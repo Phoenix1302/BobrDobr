@@ -189,24 +189,27 @@ type rawServer struct {
 }
 
 type rawConnection struct {
-	ID            any            `json:"id"`
-	Name          string         `json:"name"`
-	Proto         string         `json:"proto"` // "awg", "amnezia", "amneziawg", "ocserv", "openconnect"
-	Host          string         `json:"host"`
-	Server        string         `json:"server"`
-	Port          any            `json:"port"`
-	Username      string         `json:"username"`
-	Password      string         `json:"password"`
-	Protocol      string         `json:"protocol"`
-	ConfigContent string         `json:"config_content"`
-	ConfigText    string         `json:"config_text"`
-	Group         string         `json:"group"`
-	Mode          string         `json:"mode"`
-	URI           string         `json:"uri"`
-	Camouflage    *rawCamouflage `json:"camouflage"`
+	ID            any             `json:"id"`
+	Name          string          `json:"name"`
+	Proto         string          `json:"proto"` // "awg", "amnezia", "amneziawg", "ocserv", "openconnect"
+	Host          string          `json:"host"`
+	Server        string          `json:"server"`
+	Port          any             `json:"port"`
+	Username      string          `json:"username"`
+	Password      string          `json:"password"`
+	Protocol      string          `json:"protocol"`
+	ConfigContent string          `json:"config_content"`
+	ConfigText    string          `json:"config_text"`
+	Group         string          `json:"group"`
+	Mode          string          `json:"mode"`
+	RoutingMode   string          `json:"routing_mode"`
+	URI           string          `json:"uri"`
+	Camouflage    *rawCamouflage  `json:"camouflage"`
+	Obfuscation   *rawObfuscation `json:"obfuscation"`
 
 	// Direct AWG fields
 	IP           string `json:"ip"`
+	IPv6         string `json:"ipv6"`
 	Address      string `json:"address"`
 	DNS          string `json:"dns"`
 	Endpoint     string `json:"endpoint"`
@@ -225,11 +228,25 @@ type rawConnection struct {
 	H4           int    `json:"h4"`
 }
 
+type rawObfuscation struct {
+	Jc   int `json:"Jc"`
+	Jmin int `json:"Jmin"`
+	Jmax int `json:"Jmax"`
+	S1   int `json:"S1"`
+	S2   int `json:"S2"`
+	H1   int `json:"H1"`
+	H2   int `json:"H2"`
+	H3   int `json:"H3"`
+	H4   int `json:"H4"`
+}
+
 type rawCamouflage struct {
-	Enabled    bool   `json:"enabled"`
-	Secret     string `json:"secret"`
-	Path       string `json:"path"`
-	ConnectURL string `json:"connect_url"`
-	TLSSNI     string `json:"tls_sni"`
-	DTLS       bool   `json:"dtls"`
+	Enabled            bool   `json:"enabled"`
+	Secret             string `json:"secret"`
+	Path               string `json:"path"`
+	Query              string `json:"query"`
+	ConnectURL         string `json:"connect_url"`
+	HostWithCamouflage string `json:"host_with_camouflage"`
+	TLSSNI             string `json:"tls_sni"`
+	DTLS               bool   `json:"dtls"`
 }

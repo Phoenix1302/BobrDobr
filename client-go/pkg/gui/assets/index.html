@@ -1018,6 +1018,33 @@
       flex-shrink: 0;
     }
 
+    .mode-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 25px;
+      padding: 0 7px;
+      border-radius: var(--radius-sm);
+      font-size: 10.5px;
+      font-weight: 800;
+      letter-spacing: 0.3px;
+      white-space: nowrap;
+      flex-shrink: 0;
+      cursor: help;
+    }
+
+    .mode-badge.mode-full {
+      background-color: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(52, 211, 153, 0.42);
+      color: #34d399;
+    }
+
+    .mode-badge.mode-split {
+      background-color: rgba(59, 130, 246, 0.14);
+      border: 1px solid rgba(96, 165, 250, 0.42);
+      color: #60a5fa;
+    }
+
     .profile-name-text {
       font-size: 15px;
       font-weight: 800;
@@ -2707,7 +2734,7 @@
           <div class="brand-text-col">
             <div class="brand-title-row">
               <span class="brand-name">БобрДобр VPN</span>
-              <span class="version-badge" id="app-ver-badge" title="Нажмите для проверки обновлений">v1.3.2</span>
+              <span class="version-badge" id="app-ver-badge" title="Нажмите для проверки обновлений">v1.3.3</span>
               <span class="update-badge" id="app-update-badge" style="display:none;" onclick="openModal('update-modal')">🚀 Обновление</span>
             </div>
           </div>
@@ -2787,7 +2814,7 @@
       </div>
       <div class="logs-content" id="logs-console">
         <div class="log-row" data-tag="БОБР">
-          <span class="log-time">00:00:00</span> <span class="tag-bobr">[БОБР]</span> Гидросистема БобрДобр VPN v1.3.2 готова к работе.
+          <span class="log-time">00:00:00</span> <span class="tag-bobr">[БОБР]</span> Гидросистема БобрДобр VPN v1.3.3 готова к работе.
         </div>
       </div>
       <div class="logs-empty-state" id="logs-empty-filter" style="display:none;">
@@ -3485,7 +3512,7 @@
         <div class="sub-section-card" style="padding: 14px;">
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
             <div style="font-weight:700; color:#fff; font-size:13px;" id="update-release-title">Список изменений</div>
-            <span style="font-size:11px; color:#38bdf8; background:rgba(6,182,212,0.15); padding:2px 8px; border-radius:4px; border:1px solid rgba(6,182,212,0.3);" id="update-release-tag">v1.3.2</span>
+            <span style="font-size:11px; color:#38bdf8; background:rgba(6,182,212,0.15); padding:2px 8px; border-radius:4px; border:1px solid rgba(6,182,212,0.3);" id="update-release-tag">v1.3.3</span>
           </div>
           <div id="update-release-desc" style="white-space: pre-wrap; word-break: break-word; line-height: 1.5; font-size: 12px; color: #cbd5e1; max-height: 220px; overflow-y: auto; background: rgba(10, 15, 20, 0.4); padding: 10px 12px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.05);">Описание изменений...</div>
         </div>
@@ -3614,7 +3641,7 @@
           <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; padding-top:10px; border-top:1px solid rgba(255,255,255,0.06);">
             <div>
               <div style="font-size:11.5px; color:#fff; font-weight:700;">Версия программы:</div>
-              <div style="font-size:11px; color:var(--text-muted);">БобрДобр VPN v1.3.2 (Go Native Engine)</div>
+              <div style="font-size:11px; color:var(--text-muted);">БобрДобр VPN v1.3.3 (Go Native Engine)</div>
             </div>
             <button class="btn btn-xs" onclick="showToast('Проверка обновлений на сервере...', 'info', 2000, null, null, 'update'); callGo('checkUpdate')">🔄 Проверить обновления</button>
           </div>
@@ -5195,10 +5222,12 @@
           ? `<svg class="proto-icon" viewBox="0 0 48 48" fill="none"><circle cx="24" cy="24" r="18.5" fill="rgba(245,158,11,0.15)" stroke="#f59e0b" stroke-width="2.8"/><path d="m8.6 11 9.9 28.5 5.5-16.8 5.4 16.8 10-28.5" stroke="#f59e0b" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`
           : `<svg class="proto-icon" viewBox="0 0 24 24" fill="none"><path d="M22 12a10.06 10.06 0 0 0-20 0Z" fill="rgba(34,211,238,0.15)" stroke="#22d3ee" stroke-width="2"/><path d="M12 12v8a2 2 0 0 0 4 0M12 2v1" stroke="#22d3ee" stroke-width="2" stroke-linecap="round"/></svg>`;
 
-        const hasBypass = (p.bypass_domains && p.bypass_domains.length > 0) || p.split_tunnel;
-        const splitBadgeText = hasBypass ? "BYPASS" : "ALL";
-        const splitBadgeTitle = hasBypass ? "Маршрутизация: Раздельное туннелирование (настроены исключения)" : "Маршрутизация: Весь интернет-трафик направляется через VPN (0.0.0.0/0)";
-        const splitClass = hasBypass ? "split-active" : "";
+        const modeBadgeHtml = renderRoutingModeBadge(p);
+        const bypassCount = Array.isArray(p.bypass_domains) ? p.bypass_domains.length : 0;
+        const hasBypass = bypassCount > 0 || p.split_tunnel;
+        const bypassBadgeHtml = hasBypass
+          ? `<span class="split-badge split-active" title="Маршрутизация: настроены локальные исключения обхода VPN (${bypassCount})">BYPASS${bypassCount > 0 ? ` (${bypassCount})` : ""}</span>`
+          : "";
 
         let subRowBadgeHtml = "";
         if (isSubBlocked) {
@@ -5217,9 +5246,10 @@
               ${protoIconSvg}
               <span>${protoLabel}</span>
             </span>
+            ${modeBadgeHtml}
             <span style="font-weight:700; color:#fff;" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
             ${subRowBadgeHtml}
-            <span class="split-badge ${splitClass}" title="${splitBadgeTitle}">${splitBadgeText}</span>
+            ${bypassBadgeHtml}
             <span style="color:var(--text-muted); font-size:11px; margin-left:8px;">🌐 <span class="val-endpoint" title="${escapeHtml(endpointText)}" style="max-width:180px;">${escapeHtml(endpointText)}</span></span>
           </div>
           <button class="btn btn-xs btn-danger-xs" onclick="handleDeleteClick('${p.id}')">🗑️ Удалить</button>
@@ -5268,6 +5298,52 @@
       }, 1050);
     }
     const triggerCardSweep = triggerCardRibbon;
+
+    function resolveProfileRoutingMode(p) {
+      if (!p) return "";
+      const rm = (p.routing_mode || "").toString().trim().toLowerCase();
+      if (rm === "full" || rm === "split") return rm;
+
+      const mode = (p.mode || "").toString().trim().toLowerCase();
+      if (mode === "full" || mode === "fullde") return "full";
+      if (mode === "split") return "split";
+
+      const proto = (p.protocol || "").toString().trim().toLowerCase();
+      if (proto === "openconnect" || proto === "ocserv") {
+        const grp = ((p.openconnect_config && p.openconnect_config.authgroup) || p.group || "").toString().trim().toLowerCase();
+        if (grp === "fullde" || grp === "full") return "full";
+        if (grp !== "") return "split";
+        if (!isSubscriptionProfile(p)) return "full";
+        return "";
+      }
+
+      if (proto === "amneziawg" || proto === "amnezia" || proto === "awg") {
+        let allowed = (p.amnezia_config && p.amnezia_config.allowed_ips) || "";
+        if (!allowed) {
+          const conf = (p.amnezia_config && p.amnezia_config.config_content) || p.raw_config || "";
+          const m = conf.match(/^\s*AllowedIPs\s*=\s*(.+)$/mi);
+          if (m && m[1]) allowed = m[1].trim();
+        }
+        if (allowed) {
+          if (allowed.includes("0.0.0.0/0") || allowed.includes("::/0")) return "full";
+          return "split";
+        }
+      }
+      return "";
+    }
+
+    function renderRoutingModeBadge(p) {
+      const mode = resolveProfileRoutingMode(p);
+      if (mode === "full") {
+        const icon = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" style="vertical-align:middle;"><circle cx="12" cy="12" r="9" fill="rgba(16,185,129,0.18)" stroke="#34d399" stroke-width="2"/><ellipse cx="12" cy="12" rx="4" ry="9" stroke="#34d399" stroke-width="1.6"/><path d="M3.5 12h17" stroke="#34d399" stroke-width="1.6"/></svg>`;
+        return `<span class="mode-badge mode-full" title="Режим работы: FULL — весь интернет-трафик направляется через VPN">${icon}<span>FULL</span></span>`;
+      }
+      if (mode === "split") {
+        const icon = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" style="vertical-align:middle;"><path d="M4 12h5l4-5h6M9 12l4 5h6" stroke="#60a5fa" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/><path d="M16.5 4.8L19 7l-2.5 2.2M16.5 14.8L19 17l-2.5 2.2" stroke="#60a5fa" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+        return `<span class="mode-badge mode-split" title="Режим работы: SPLIT — раздельное туннелирование (целевые маршруты)">${icon}<span>SPLIT</span></span>`;
+      }
+      return "";
+    }
 
     function renderProfiles(profiles, activeId) {
       const container = document.getElementById("profile-list-container");
@@ -5322,12 +5398,15 @@
           endpointText = p.amnezia_config.endpoint;
         }
 
+        const routingMode = resolveProfileRoutingMode(p);
+
         // Live Search Filter
         if (searchQuery) {
           const nameMatch = (p.name || "").toLowerCase().includes(searchQuery);
           const endMatch = endpointText.toLowerCase().includes(searchQuery);
           const protoMatch = protoLabel.toLowerCase().includes(searchQuery);
-          if (!nameMatch && !endMatch && !protoMatch) return;
+          const modeMatch = routingMode && routingMode.includes(searchQuery);
+          if (!nameMatch && !endMatch && !protoMatch && !modeMatch) return;
         }
         matchedCount++;
 
@@ -5369,10 +5448,12 @@
           statusBadgeClass = "frozen";
         }
 
-        const hasBypass = (p.bypass_domains && p.bypass_domains.length > 0) || p.split_tunnel;
-        const splitBadgeText = hasBypass ? "BYPASS" : "ALL";
-        const splitBadgeTitle = hasBypass ? "Маршрутизация: Раздельное туннелирование (настроены исключения)" : "Маршрутизация: Весь интернет-трафик направляется через VPN (0.0.0.0/0)";
-        const splitClass = hasBypass ? "split-active" : "";
+        const modeBadgeHtml = renderRoutingModeBadge(p);
+        const bypassCount = Array.isArray(p.bypass_domains) ? p.bypass_domains.length : 0;
+        const hasBypass = bypassCount > 0 || p.split_tunnel;
+        const bypassBadgeHtml = hasBypass
+          ? `<span class="divider">|</span><span class="split-badge split-active" title="Маршрутизация: настроены локальные исключения обхода VPN (${bypassCount})">BYPASS${bypassCount > 0 ? ` (${bypassCount})` : ""}</span>`
+          : "";
 
         let cardFrozenClass = "";
         if (isBlocked) {
@@ -5402,6 +5483,7 @@
                 <span>${protoLabel}</span>
               </span>
               ${isSub ? `<span class="sub-badge">${subIconSvg}<span>sub</span></span>` : ""}
+              ${modeBadgeHtml}
               <span class="profile-name-text" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
               ${badgeHtml}
             </div>
@@ -5417,8 +5499,7 @@
               <span>🌐 <span class="val-highlight val-endpoint" title="${escapeHtml(endpointText)}">${escapeHtml(endpointText)}</span></span>
               <span class="divider">|</span>
               <span>📡 <span class="val-highlight" style="color:#fbbf24;">${escapeHtml(p.address || 'Авто')}</span></span>
-              <span class="divider">|</span>
-              <span class="split-badge ${splitClass}" title="${splitBadgeTitle}">${splitBadgeText}</span>
+              ${bypassBadgeHtml}
             </div>
             <div class="card-mgmt-btns">
               <button class="btn btn-xs" onclick="event.stopPropagation(); openEditProfileModal('${p.id}')">⚙ <span>Настройки</span></button>
@@ -6455,7 +6536,7 @@
             if (data.error) {
               showToast(`Ошибка проверки обновлений: ${data.error}`, "error", 5000, null, null, "update");
             } else {
-              const ver = data.latest ? (data.latest.startsWith("v") ? data.latest : "v" + data.latest) : "v1.3.2";
+              const ver = data.latest ? (data.latest.startsWith("v") ? data.latest : "v" + data.latest) : "v1.3.3";
               showToast(`У вас установлена актуальная версия БобрДобр VPN (${ver})`, "success", 4000, null, null, "update");
             }
           }
@@ -6463,14 +6544,14 @@
 
         case "ready": {
           const appVerEl = document.getElementById("app-ver-badge");
-          if (appVerEl) appVerEl.textContent = "v1.3.2";
+          if (appVerEl) appVerEl.textContent = "v1.3.3";
           break;
         }
 
         case "settingsLoaded":
           {
             const appVerEl = document.getElementById("app-ver-badge");
-            if (appVerEl) appVerEl.textContent = "v1.3.2";
+            if (appVerEl) appVerEl.textContent = "v1.3.3";
           }
           if (data) {
             appState.settings = data;
@@ -6608,7 +6689,7 @@
       if (typeof window.nativeBridgeCall === "function") {
         bridgeReady = true;
         const appVerEl = document.getElementById("app-ver-badge");
-        if (appVerEl) appVerEl.textContent = "v1.3.2";
+        if (appVerEl) appVerEl.textContent = "v1.3.3";
         callGo("ready");
       } else {
         setTimeout(initBridge, 60);

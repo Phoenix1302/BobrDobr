@@ -718,3 +718,65 @@ func TestMigrateLegacyConfig_BypassDomains(t *testing.T) {
 		t.Fatalf("unexpected domains: %+v", profs[0].BypassDomains)
 	}
 }
+
+func TestSaveSubscriptionProfile_UpdatesRoutingModeOnSync(t *testing.T) {
+	tempDir := t.TempDir()
+	storePath := filepath.Join(tempDir, "settings_routing.json")
+	store, err := NewStore(storePath)
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+
+	key := testWGKey()
+	initial := Profile{
+		ID:             "sub-mode-1",
+		Name:           "Egor_awg1-sub",
+		Protocol:       ProtocolAmneziaWG,
+		Server:         "bobr.netphoenix.ru",
+		Port:           51820,
+		RoutingMode:    "split",
+		IsSubscription: true,
+		SubID:          "sub-mode-1",
+		BypassDomains:  []string{"example.org"},
+		SplitTunnel:    true,
+		AmneziaConfig: &AmneziaWGConfig{
+			Address:    "10.8.0.2/32",
+			PrivateKey: key,
+			PublicKey:  key,
+		},
+	}
+	if err := store.SaveSubscriptionProfile(initial); err != nil {
+		t.Fatalf("failed to save initial profile: %v", err)
+	}
+
+	// Simulate server switching the user from split -> full and syncing again
+	synced := Profile{
+		ID:             "sub-mode-1",
+		Name:           "Egor_awg1-sub",
+		Protocol:       ProtocolAmneziaWG,
+		Server:         "bobr.netphoenix.ru",
+		Port:           51820,
+		RoutingMode:    "full",
+		IsSubscription: true,
+		SubID:          "sub-mode-1",
+		AmneziaConfig: &AmneziaWGConfig{
+			Address:    "10.8.0.2/32",
+			PrivateKey: key,
+			PublicKey:  key,
+		},
+	}
+	if err := store.SaveSubscriptionProfile(synced); err != nil {
+		t.Fatalf("failed to sync profile: %v", err)
+	}
+
+	got, err := store.GetProfile("sub-mode-1")
+	if err != nil {
+		t.Fatalf("failed to load profile: %v", err)
+	}
+	if got.RoutingMode != "full" {
+		t.Fatalf("expected updated routing_mode 'full', got %q", got.RoutingMode)
+	}
+	if !got.SplitTunnel || len(got.BypassDomains) != 1 || got.BypassDomains[0] != "example.org" {
+		t.Fatalf("expected client bypass domains to be preserved on mode update, got %+v", got)
+	}
+}

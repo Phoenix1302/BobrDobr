@@ -723,3 +723,137 @@ func TestValidateSubscriptionURL(t *testing.T) {
 		t.Fatalf("expected error for invalid URL")
 	}
 }
+
+func TestRoutingModeResolutionAndFallback(t *testing.T) {
+	// Test exact new JSON format from specification + fallback rules for legacy servers
+	jsonPayload := `{
+		"status": "active",
+		"user": {
+			"username": "Egor",
+			"role": "user",
+			"expires_at": "2027-02-02T23:59:59"
+		},
+		"server": {
+			"host": "bobr.netphoenix.ru",
+			"app_version": "1.4.3"
+		},
+		"connections": [
+			{
+				"id": 1,
+				"proto": "awg",
+				"name": "Egor_awg1",
+				"mode": "split",
+				"routing_mode": "split",
+				"ip": "10.8.0.2",
+				"ipv6": "fd08:8:0::2",
+				"endpoint": "bobr.netphoenix.ru:51820",
+				"dns": "10.8.0.1",
+				"allowed_ips": "10.8.0.0/24, 192.168.0.0/16",
+				"obfuscation": {
+					"Jc": 4,
+					"Jmin": 50,
+					"Jmax": 1000,
+					"S1": 15,
+					"S2": 25,
+					"H1": 1,
+					"H2": 2,
+					"H3": 3,
+					"H4": 4
+				}
+			},
+			{
+				"id": 2,
+				"proto": "ocserv",
+				"name": "Egor_oc1",
+				"host": "bobr.netphoenix.ru",
+				"port": 443,
+				"mode": "fullde",
+				"routing_mode": "full",
+				"group": "fullde",
+				"username": "Egor_oc1",
+				"password": "vpn_password",
+				"uri": "anyconnect://bobr.netphoenix.ru:443/?secret&username=Egor_oc1",
+				"camouflage": {
+					"enabled": true,
+					"secret": "secret",
+					"path": "/?secret",
+					"query": "?secret",
+					"connect_url": "https://bobr.netphoenix.ru:443/?secret",
+					"host_with_camouflage": "bobr.netphoenix.ru:443/?secret",
+					"tls_sni": "bobr.netphoenix.ru",
+					"dtls": true
+				}
+			},
+			{
+				"id": 3,
+				"proto": "ocserv",
+				"name": "Legacy_OC_GroupFullde",
+				"host": "bobr.netphoenix.ru",
+				"port": 443,
+				"group": "fullde"
+			},
+			{
+				"id": 4,
+				"proto": "ocserv",
+				"name": "Legacy_OC_GroupSplit",
+				"host": "bobr.netphoenix.ru",
+				"port": 443,
+				"group": "default"
+			},
+			{
+				"id": 5,
+				"proto": "awg",
+				"name": "Legacy_AWG_ModeFullde",
+				"mode": "fullde",
+				"endpoint": "bobr.netphoenix.ru:51820"
+			},
+			{
+				"id": 6,
+				"proto": "awg",
+				"name": "Priority_RoutingMode_Over_Mode",
+				"mode": "fullde",
+				"routing_mode": "split",
+				"endpoint": "bobr.netphoenix.ru:51820"
+			}
+		]
+	}`
+
+	info, err := DecodeSubscriptionPayload([]byte(jsonPayload), "https://bobr.netphoenix.ru/api/v1/sub/tok", "")
+	if err != nil {
+		t.Fatalf("failed to decode subscription payload: %v", err)
+	}
+	if len(info.Profiles) != 6 {
+		t.Fatalf("expected 6 profiles, got %d", len(info.Profiles))
+	}
+
+	expected := []struct {
+		name string
+		mode string
+	}{
+		{"Egor_awg1-sub", "split"},
+		{"Egor_oc1-sub", "full"},
+		{"Legacy_OC_GroupFullde-sub", "full"},
+		{"Legacy_OC_GroupSplit-sub", "split"},
+		{"Legacy_AWG_ModeFullde-sub", "full"},
+		{"Priority_RoutingMode_Over_Mode-sub", "split"},
+	}
+
+	for i, exp := range expected {
+		p := info.Profiles[i]
+		if p.Name != exp.name {
+			t.Errorf("[%d] expected name %q, got %q", i, exp.name, p.Name)
+		}
+		if p.RoutingMode != exp.mode {
+			t.Errorf("[%d] (%s) expected routing_mode %q, got %q", i, p.Name, exp.mode, p.RoutingMode)
+		}
+	}
+
+	// Verify nested obfuscation fallback populated AWG config when config_text is absent
+	awg := info.Profiles[0].AmneziaConfig
+	if awg == nil || awg.Jc != 4 || awg.Jmin != 50 || awg.Jmax != 1000 || awg.S1 != 15 || awg.S2 != 25 || awg.H4 != 4 {
+		t.Fatalf("expected nested obfuscation fields to be mapped, got %+v", awg)
+	}
+	if info.Profiles[1].OpenConnect == nil || info.Profiles[1].OpenConnect.AuthGroup != "fullde" {
+		t.Fatalf("expected OpenConnect AuthGroup 'fullde', got %+v", info.Profiles[1].OpenConnect)
+	}
+}

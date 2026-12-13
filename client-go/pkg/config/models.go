@@ -26,6 +26,7 @@ type Profile struct {
 	Server         string              `json:"server"`
 	Port           int                 `json:"port"`
 	Address        string              `json:"address,omitempty"`
+	RoutingMode    string              `json:"routing_mode,omitempty"` // "split" or "full"
 	Status         string              `json:"status,omitempty"`
 	CreatedAt      time.Time           `json:"created_at"`
 	SplitTunnel    bool                `json:"split_tunnel"`

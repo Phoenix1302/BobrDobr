@@ -306,12 +306,14 @@ func DecodeSubscriptionPayload(raw []byte, subURL string, userinfoHeader string)
 		confText := string(workingPayload)
 		awgCfg, srvHost, srvPort, err := ParseAmneziaWGConfigText(confText)
 		if err == nil {
+			routingMode := ResolveRoutingModeFromAllowedIPs(awgCfg.AllowedIPs)
 			prof := config.Profile{
 				ID:             "sub-awg-raw",
 				Name:           "vpn-sub",
 				Protocol:       config.ProtocolAmneziaWG,
 				Server:         srvHost,
 				Port:           srvPort,
+				RoutingMode:    routingMode,
 				CreatedAt:      time.Now().UTC(),
 				AmneziaConfig:  awgCfg,
 				IsSubscription: true,
@@ -408,6 +410,54 @@ func parseFromRawResponse(resp *rawSubscriptionResponse, raw []byte, subURL, use
 	return info, nil
 }
 
+// ResolveRoutingModeFromAllowedIPs infers "full" or "split" from WireGuard AllowedIPs.
+func ResolveRoutingModeFromAllowedIPs(allowedIPs string) string {
+	trimmed := strings.TrimSpace(allowedIPs)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "0.0.0.0/0") || strings.Contains(trimmed, "::/0") {
+		return "full"
+	}
+	return "split"
+}
+
+// ResolveRoutingMode determines the unified routing mode ("full" or "split") for a subscription connection.
+// Priority:
+// 1. Explicit routing_mode ("full" or "split")
+// 2. Fallback for older servers: mode ("full" or "fullde" -> "full", "split" -> "split")
+// 3. Fallback for legacy ocserv: group == "fullde" (or "full") -> "full", non-empty group -> "split"
+// 4. Fallback for legacy AWG: inspect AllowedIPs (contains 0.0.0.0/0 or ::/0 -> "full", else non-empty -> "split")
+func ResolveRoutingMode(conn *rawConnection, allowedIPs string) string {
+	if conn == nil {
+		return ""
+	}
+	if rm := strings.ToLower(strings.TrimSpace(conn.RoutingMode)); rm == "full" || rm == "split" {
+		return rm
+	}
+	if mode := strings.ToLower(strings.TrimSpace(conn.Mode)); mode != "" {
+		switch mode {
+		case "full", "fullde":
+			return "full"
+		case "split":
+			return "split"
+		}
+	}
+	proto := strings.ToLower(strings.TrimSpace(conn.Proto))
+	if proto == "ocserv" || proto == "openconnect" {
+		if grp := strings.ToLower(strings.TrimSpace(conn.Group)); grp != "" {
+			if grp == "fullde" || grp == "full" {
+				return "full"
+			}
+			return "split"
+		}
+	}
+	if proto == "awg" || proto == "amnezia" || proto == "amneziawg" {
+		return ResolveRoutingModeFromAllowedIPs(allowedIPs)
+	}
+	return ""
+}
+
 func convertConnectionToProfile(conn *rawConnection, index int) *config.Profile {
 	proto := strings.ToLower(strings.TrimSpace(conn.Proto))
 	rawName := strings.TrimSpace(conn.Name)
@@ -442,6 +492,35 @@ func convertConnectionToProfile(conn *rawConnection, index int) *config.Profile 
 			H2:           conn.H2,
 			H3:           conn.H3,
 			H4:           conn.H4,
+		}
+		if conn.Obfuscation != nil {
+			if awgCfg.Jc == 0 {
+				awgCfg.Jc = conn.Obfuscation.Jc
+			}
+			if awgCfg.Jmin == 0 {
+				awgCfg.Jmin = conn.Obfuscation.Jmin
+			}
+			if awgCfg.Jmax == 0 {
+				awgCfg.Jmax = conn.Obfuscation.Jmax
+			}
+			if awgCfg.S1 == 0 {
+				awgCfg.S1 = conn.Obfuscation.S1
+			}
+			if awgCfg.S2 == 0 {
+				awgCfg.S2 = conn.Obfuscation.S2
+			}
+			if awgCfg.H1 == 0 {
+				awgCfg.H1 = conn.Obfuscation.H1
+			}
+			if awgCfg.H2 == 0 {
+				awgCfg.H2 = conn.Obfuscation.H2
+			}
+			if awgCfg.H3 == 0 {
+				awgCfg.H3 = conn.Obfuscation.H3
+			}
+			if awgCfg.H4 == 0 {
+				awgCfg.H4 = conn.Obfuscation.H4
+			}
 		}
 		if conn.IP != "" && awgCfg.Address == "" {
 			awgCfg.Address = conn.IP
@@ -534,6 +613,7 @@ func convertConnectionToProfile(conn *rawConnection, index int) *config.Profile 
 			Server:         serverHost,
 			Port:           serverPort,
 			Address:        awgCfg.Address,
+			RoutingMode:    ResolveRoutingMode(conn, awgCfg.AllowedIPs),
 			RawConfig:      confText,
 			CreatedAt:      time.Now().UTC(),
 			AmneziaConfig:  awgCfg,
@@ -582,6 +662,7 @@ func convertConnectionToProfile(conn *rawConnection, index int) *config.Profile 
 			Password:    conn.Password,
 			Protocol:    proto,
 			Camouflage:  camoSecret,
+			AuthGroup:   conn.Group,
 			DisableIPv6: false,
 		}
 
@@ -591,6 +672,7 @@ func convertConnectionToProfile(conn *rawConnection, index int) *config.Profile 
 			Protocol:       config.ProtocolOpenConnect,
 			Server:         serverHost,
 			Port:           port,
+			RoutingMode:    ResolveRoutingMode(conn, ""),
 			CreatedAt:      time.Now().UTC(),
 			OpenConnect:    ocCfg,
 			IsSubscription: true,
