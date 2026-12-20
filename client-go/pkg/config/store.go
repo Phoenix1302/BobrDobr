@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"time"
 )
@@ -20,8 +21,9 @@ var (
 
 // StoreState represents the serialized schema saved inside the encrypted vault.
 type StoreState struct {
-	Settings Settings  `json:"settings"`
-	Profiles []Profile `json:"profiles"`
+	Bypass   *SubscriptionBypass `json:"subscription_bypass,omitempty"`
+	Settings Settings            `json:"settings"`
+	Profiles []Profile           `json:"profiles"`
 }
 
 // StoreOption defines functional configuration options for Store.
@@ -69,7 +71,11 @@ func NewStore(filePath string, opts ...StoreOption) (*Store, error) {
 	}
 
 	// Default encryptor: Composite (handles AES-GCM and DPAPI)
-	store.encryptor = NewCompositeEncryptor(NewAESGCMEncryptor(nil), nil)
+	var primary Encryptor
+	if runtime.GOOS == "windows" {
+		primary = NewDPAPIEncryptor()
+	}
+	store.encryptor = NewCompositeEncryptor(primary, nil)
 
 	for _, opt := range opts {
 		opt(store)
@@ -85,6 +91,14 @@ func NewStore(filePath string, opts ...StoreOption) (*Store, error) {
 	if err := store.loadWithFallback(); err != nil {
 		return nil, err
 	}
+	if b, changed := CollectLegacyBypass(store.state.Profiles); changed {
+		if store.state.Bypass == nil && b.Available() {
+			store.state.Bypass = &b
+		}
+		if err := store.persistLocked(store.state, true); err != nil {
+			return nil, err
+		}
+	}
 
 	return store, nil
 }
@@ -93,11 +107,30 @@ func NewStore(filePath string, opts ...StoreOption) (*Store, error) {
 func (s *Store) GetSettings() (Settings, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.state.Settings, nil
+	st := s.state.Settings
+	st.BypassMode = NormalizeBypassMode(st.BypassMode)
+	return st, nil
 }
 
 // SaveSettings updates and atomically persists settings to disk.
 func (s *Store) SaveSettings(settings Settings) error {
+	return s.saveSettings(settings, nil, nil)
+}
+
+func (s *Store) GetSubscriptionBypass() SubscriptionBypass {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.state.Bypass != nil {
+		return *s.state.Bypass
+	}
+	return SubscriptionBypass{}
+}
+
+func (s *Store) SaveSubscription(settings Settings, b SubscriptionBypass, profiles []Profile) error {
+	return s.saveSettings(settings, &b, profiles)
+}
+
+func (s *Store) saveSettings(settings Settings, bypass *SubscriptionBypass, profiles []Profile) error {
 	if err := settings.Validate(); err != nil {
 		return fmt.Errorf("invalid settings: %w", err)
 	}
@@ -105,8 +138,44 @@ func (s *Store) SaveSettings(settings Settings) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.state.Settings = settings
-	return s.persistLocked()
+	next := s.state
+	if settings.SubscriptionURL != next.Settings.SubscriptionURL || settings.SubscriptionURL == "" {
+		next.Bypass = nil
+	}
+	if bypass != nil {
+		next.Profiles = slices.Clone(next.Profiles)
+		for _, p := range profiles {
+			if err := next.upsertSubscriptionProfile(p); err != nil {
+				return err
+			}
+		}
+		next.Bypass = nil
+		if settings.SubscriptionURL != "" && bypass.Available() {
+			next.Bypass = bypass
+		}
+	}
+	next.Settings = settings
+	return s.commitLocked(next)
+}
+
+func (s *Store) DeleteSubscription() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := s.state
+	next.Bypass = nil
+	st := &next.Settings
+	st.SubscriptionURL, st.SubscriptionToken, st.SubscriptionUsername, st.SubscriptionServer, st.SubscriptionStatus = "", "", "", "", ""
+	st.SubscriptionExpiresAt, st.LastSyncTime = time.Time{}, time.Time{}
+	next.Profiles = slices.DeleteFunc(slices.Clone(next.Profiles), func(p Profile) bool {
+		if !p.IsSubscription && p.SubID == "" {
+			return false
+		}
+		if p.ID == st.ActiveProfileID {
+			st.ActiveProfileID = ""
+		}
+		return true
+	})
+	return s.commitLocked(next)
 }
 
 // ListProfiles returns a copy of all configured profiles.
@@ -115,7 +184,9 @@ func (s *Store) ListProfiles() ([]Profile, error) {
 	defer s.mu.RUnlock()
 
 	result := make([]Profile, len(s.state.Profiles))
-	copy(result, s.state.Profiles)
+	for i, p := range s.state.Profiles {
+		result[i] = cloneProfile(p)
+	}
 	return result, nil
 }
 
@@ -126,7 +197,7 @@ func (s *Store) GetProfile(id string) (Profile, error) {
 
 	for _, p := range s.state.Profiles {
 		if p.ID == id {
-			return p, nil
+			return cloneProfile(p), nil
 		}
 	}
 	return Profile{}, ErrProfileNotFound
@@ -148,19 +219,22 @@ func (s *Store) SaveProfile(profile Profile) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	next := s.state
+	next.Profiles = slices.Clone(next.Profiles)
+	profile = cloneProfile(profile)
 	found := false
 	for i, p := range s.state.Profiles {
 		if p.ID == profile.ID {
-			s.state.Profiles[i] = profile
+			next.Profiles[i] = profile
 			found = true
 			break
 		}
 	}
 	if !found {
-		s.state.Profiles = append(s.state.Profiles, profile)
+		next.Profiles = append(next.Profiles, profile)
 	}
 
-	return s.persistLocked()
+	return s.commitLocked(next)
 }
 
 // SaveSubscriptionProfile creates or updates a profile fetched from a remote subscription provider.
@@ -169,9 +243,23 @@ func (s *Store) SaveProfile(profile Profile) error {
 func (s *Store) SaveSubscriptionProfile(profile Profile) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	next := s.state
+	next.Profiles = slices.Clone(next.Profiles)
+	if err := next.upsertSubscriptionProfile(profile); err != nil {
+		return err
+	}
+	return s.commitLocked(next)
+}
 
+func (next *StoreState) upsertSubscriptionProfile(profile Profile) error {
 	foundIdx := -1
-	for i, p := range s.state.Profiles {
+	for i, p := range next.Profiles {
+		if !p.IsSubscription {
+			if profile.ID != "" && p.ID == profile.ID {
+				return errors.New("subscription profile conflicts with local profile")
+			}
+			continue
+		}
 		if p.ID == profile.ID || (profile.SubID != "" && p.SubID == profile.SubID) ||
 			(profile.IsSubscription && p.IsSubscription && profile.Name != "" && p.Name == profile.Name) {
 			foundIdx = i
@@ -180,7 +268,7 @@ func (s *Store) SaveSubscriptionProfile(profile Profile) error {
 	}
 
 	if foundIdx >= 0 {
-		existing := s.state.Profiles[foundIdx]
+		existing := next.Profiles[foundIdx]
 		// Retain existing client routing configurations if not provided by server
 		if len(profile.BypassDomains) == 0 && len(existing.BypassDomains) > 0 {
 			profile.BypassDomains = make([]string, len(existing.BypassDomains))
@@ -209,13 +297,14 @@ func (s *Store) SaveSubscriptionProfile(profile Profile) error {
 		return fmt.Errorf("invalid profile: %w", err)
 	}
 
+	profile = cloneProfile(profile)
 	if foundIdx >= 0 {
-		s.state.Profiles[foundIdx] = profile
+		next.Profiles[foundIdx] = profile
 	} else {
-		s.state.Profiles = append(s.state.Profiles, profile)
+		next.Profiles = append(next.Profiles, profile)
 	}
 
-	return s.persistLocked()
+	return nil
 }
 
 // DeleteProfile removes a profile by ID and atomically persists to disk.
@@ -235,13 +324,36 @@ func (s *Store) DeleteProfile(id string) error {
 		return ErrProfileNotFound
 	}
 
-	s.state.Profiles = append(s.state.Profiles[:foundIdx], s.state.Profiles[foundIdx+1:]...)
+	next := s.state
+	next.Profiles = slices.Delete(slices.Clone(next.Profiles), foundIdx, foundIdx+1)
 
 	if s.state.Settings.ActiveProfileID == id {
-		s.state.Settings.ActiveProfileID = ""
+		next.Settings.ActiveProfileID = ""
 	}
 
-	return s.persistLocked()
+	return s.commitLocked(next)
+}
+
+func cloneProfile(p Profile) Profile {
+	p.BypassDomains = slices.Clone(p.BypassDomains)
+	if p.OpenConnect != nil {
+		cfg := *p.OpenConnect
+		cfg.WSBypass, cfg.WSURL, cfg.WSAuthSecret, cfg.WSMode, cfg.WSPingIntervalSec = false, "", "", "", 0
+		p.OpenConnect = &cfg
+	}
+	if p.AmneziaConfig != nil {
+		cfg := *p.AmneziaConfig
+		p.AmneziaConfig = &cfg
+	}
+	return p
+}
+
+func (s *Store) commitLocked(next StoreState) error {
+	if err := s.persistLocked(next, true); err != nil {
+		return err
+	}
+	s.state = next
+	return nil
 }
 
 // loadWithFallback attempts to load from the main file, falling back to .bak if corruption occurs.
@@ -273,7 +385,9 @@ func (s *Store) loadWithFallback() error {
 		if err == nil {
 			s.state = *state
 			// Restore main file from healthy backup
-			_ = s.persistLocked()
+			if err := s.persistLocked(*state, false); err != nil {
+				return fmt.Errorf("restore config: %w", err)
+			}
 			return nil
 		}
 		return fmt.Errorf("%w: main error (%v), backup error (%v)", ErrStoreCorrupted, mainErr, err)
@@ -315,6 +429,9 @@ func (s *Store) readAndDecryptFile(path string) (*StoreState, error) {
 	// Case 2 & 3: Plaintext inspection
 	var rawCheck map[string]json.RawMessage
 	if err := json.Unmarshal(data, &rawCheck); err == nil {
+		if _, ok := rawCheck["encryption"]; ok {
+			return nil, errors.New("invalid storage envelope")
+		}
 		// Case 2: Native plaintext StoreState JSON format (has explicit "settings" object)
 		if _, hasSettings := rawCheck["settings"]; hasSettings {
 			var plainState StoreState
@@ -325,7 +442,7 @@ func (s *Store) readAndDecryptFile(path string) (*StoreState, error) {
 
 		// Case 3: Legacy Python client settings.json format (top-level properties)
 		var legacyMap map[string]interface{}
-		if err := json.Unmarshal(data, &legacyMap); err == nil {
+		if err := json.Unmarshal(data, &legacyMap); err == nil && (legacyMap["profiles"] != nil || legacyMap["active_profile_id"] != nil || legacyMap["subscription_url"] != nil || legacyMap["subscription_token"] != nil || legacyMap["kill_switch"] != nil || legacyMap["dns_leak_protection"] != nil) {
 			if migrated := migrateLegacyConfig(legacyMap); migrated != nil {
 				return migrated, nil
 			}
@@ -440,8 +557,8 @@ func migrateLegacyConfig(raw map[string]interface{}) *StoreState {
 
 // persistLocked atomically writes state to disk with .bak fallback.
 // Caller MUST hold s.mu Lock.
-func (s *Store) persistLocked() error {
-	raw, err := json.Marshal(s.state)
+func (s *Store) persistLocked(next StoreState, backup bool) error {
+	raw, err := json.Marshal(next)
 	if err != nil {
 		return fmt.Errorf("failed to marshal store state: %w", err)
 	}
@@ -457,10 +574,25 @@ func (s *Store) persistLocked() error {
 	}
 
 	// 1. If destination file exists and is valid, backup to .bak
-	if fileExists(s.filePath) {
-		currentBytes, err := os.ReadFile(s.filePath)
-		if err == nil && len(currentBytes) > 0 {
-			_ = safeWriteFile(s.bakPath, currentBytes)
+	if backup && fileExists(s.filePath) {
+		// Re-encode the last committed state so legacy plaintext is never copied to .bak.
+		previous, err := json.Marshal(s.state)
+		if err != nil {
+			return err
+		}
+		enc, err := s.encryptor.Encrypt(previous)
+		if err != nil {
+			return err
+		}
+		data, err := json.Marshal(enc)
+		if err != nil {
+			return err
+		}
+		if err := safeWriteFile(s.bakPath+".tmp", data); err != nil {
+			return err
+		}
+		if err := os.Rename(s.bakPath+".tmp", s.bakPath); err != nil {
+			return err
 		}
 	}
 
@@ -470,7 +602,7 @@ func (s *Store) persistLocked() error {
 	}
 
 	// 3. Atomic rename tmp -> destination
-	if err := atomicRename(s.tmpPath, s.filePath); err != nil {
+	if err := os.Rename(s.tmpPath, s.filePath); err != nil {
 		_ = os.Remove(s.tmpPath)
 		return fmt.Errorf("failed to atomically rename config file: %w", err)
 	}
@@ -491,20 +623,6 @@ func safeWriteFile(path string, data []byte) error {
 	}
 
 	return f.Sync()
-}
-
-// atomicRename handles atomic replace across operating systems.
-func atomicRename(src, dst string) error {
-	err := os.Rename(src, dst)
-	if err == nil {
-		return nil
-	}
-	if runtime.GOOS == "windows" {
-		// On Windows, if destination exists, remove first then rename
-		_ = os.Remove(dst)
-		return os.Rename(src, dst)
-	}
-	return err
 }
 
 func fileExists(path string) bool {

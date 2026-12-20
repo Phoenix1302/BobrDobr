@@ -40,7 +40,7 @@ type ServerError struct {
 	Message    string          `json:"message"`
 	ServerHost string          `json:"server_host"`
 	CabinetURL string          `json:"cabinet_url"`
-	RawBody    string          `json:"raw_body"`
+	RawBody    string          `json:"-"`
 }
 
 func (e *ServerError) Error() string {
@@ -140,23 +140,24 @@ func parseFrozenValue(val any) int {
 
 // SubscriptionInfo holds the parsed and processed details of a subscription bundle.
 type SubscriptionInfo struct {
-	URL            string             `json:"url"`
-	CabinetURL     string             `json:"cabinet_url"`
-	UserID         string             `json:"user_id"`
-	Username       string             `json:"username"`
-	Role           string             `json:"role"`
-	Status         SubscriptionStatus `json:"status"`
-	ExpiresAt      time.Time          `json:"expires_at"`
-	DaysLeft       int                `json:"days_left"`
-	IsActive       bool               `json:"is_active"`
-	IsFrozen       bool               `json:"is_frozen"`
-	IsExpired      bool               `json:"is_expired"`
-	IsExpiringSoon bool               `json:"is_expiring_soon"`
-	Profiles       []config.Profile   `json:"profiles"`
-	ServerHost     string             `json:"server_host"`
-	AppVersion     string             `json:"app_version"`
-	LastSync       time.Time          `json:"last_sync"`
-	RawResponse    []byte             `json:"-"`
+	Bypass         config.SubscriptionBypass `json:"-"`
+	URL            string                    `json:"url"`
+	CabinetURL     string                    `json:"cabinet_url"`
+	UserID         string                    `json:"user_id"`
+	Username       string                    `json:"username"`
+	Role           string                    `json:"role"`
+	Status         SubscriptionStatus        `json:"status"`
+	ExpiresAt      time.Time                 `json:"expires_at"`
+	DaysLeft       int                       `json:"days_left"`
+	IsActive       bool                      `json:"is_active"`
+	IsFrozen       bool                      `json:"is_frozen"`
+	IsExpired      bool                      `json:"is_expired"`
+	IsExpiringSoon bool                      `json:"is_expiring_soon"`
+	Profiles       []config.Profile          `json:"profiles"`
+	ServerHost     string                    `json:"server_host"`
+	AppVersion     string                    `json:"app_version"`
+	LastSync       time.Time                 `json:"last_sync"`
+	RawResponse    []byte                    `json:"-"`
 }
 
 // Internal raw JSON response representations from subscription APIs.
@@ -168,6 +169,11 @@ type rawSubscriptionResponse struct {
 	DashboardURL string          `json:"dashboard_url"`
 	User         *rawUser        `json:"user"`
 	Server       *rawServer      `json:"server"`
+	Bypass       *rawBypass      `json:"bypass"`
+	WSURL        string          `json:"ws_url"`
+	WSAuthSecret string          `json:"ws_auth_secret"`
+	WSMode       string          `json:"ws_mode"`
+	WSPingSec    int             `json:"ws_ping_interval_sec"`
 	Connections  []rawConnection `json:"connections"`
 	Profiles     []rawConnection `json:"profiles"` // alternate naming
 	Servers      []rawConnection `json:"servers"`  // alternate naming
@@ -205,7 +211,15 @@ type rawConnection struct {
 	RoutingMode   string          `json:"routing_mode"`
 	URI           string          `json:"uri"`
 	Camouflage    *rawCamouflage  `json:"camouflage"`
+	Bypass        *rawBypass      `json:"bypass"`
 	Obfuscation   *rawObfuscation `json:"obfuscation"`
+
+	// Optional bypass channel fields on connection
+	WSBypass          bool   `json:"ws_bypass"`
+	WSURL             string `json:"ws_url"`
+	WSAuthSecret      string `json:"ws_auth_secret"`
+	WSMode            string `json:"ws_mode"`
+	WSPingIntervalSec int    `json:"ws_ping_interval_sec"`
 
 	// Direct AWG fields
 	IP           string `json:"ip"`
@@ -249,4 +263,19 @@ type rawCamouflage struct {
 	HostWithCamouflage string `json:"host_with_camouflage"`
 	TLSSNI             string `json:"tls_sni"`
 	DTLS               bool   `json:"dtls"`
+	WSBypass           bool   `json:"ws_bypass"`
+	WSURL              string `json:"ws_url"`
+	WSAuthSecret       string `json:"ws_auth_secret"`
+	WSMode             string `json:"ws_mode"`
+	WSPingIntervalSec  int    `json:"ws_ping_interval_sec"`
+}
+
+type rawBypass struct {
+	Enabled           *bool  `json:"enabled"`
+	WSBypass          bool   `json:"ws_bypass"`
+	WSURL             string `json:"ws_url"`
+	WSAuthSecret      string `json:"ws_auth_secret"`
+	AuthSecret        string `json:"auth_secret"`
+	WSMode            string `json:"ws_mode"`
+	WSPingIntervalSec int    `json:"ws_ping_interval_sec"`
 }

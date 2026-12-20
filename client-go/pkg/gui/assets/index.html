@@ -1150,6 +1150,95 @@
       padding: 2px 7px;
     }
 
+    /* Bypass mode segmented toggle & banner */
+    .bypass-segment {
+      display: inline-flex;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 9px;
+      padding: 3px;
+      gap: 3px;
+      width: 100%;
+    }
+    .bypass-segment.disabled {
+      opacity: 0.45;
+      pointer-events: none;
+    }
+    .bypass-seg-btn {
+      flex: 1;
+      border: none;
+      background: transparent;
+      color: #94a3b8;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 6px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .bypass-seg-btn:hover {
+      color: #f8fafc;
+      background: rgba(255, 255, 255, 0.06);
+    }
+    .bypass-seg-btn.active {
+      color: #0f172a;
+      background: linear-gradient(135deg, #22d3ee, #06b6d4);
+      box-shadow: 0 2px 10px rgba(6, 182, 212, 0.32);
+    }
+    .bypass-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 9.5px;
+      font-weight: 800;
+      letter-spacing: 0.4px;
+      text-transform: uppercase;
+      padding: 2px 6px;
+      border-radius: 6px;
+      color: #67e8f9;
+      background: rgba(6, 182, 212, 0.15);
+      border: 1px solid rgba(34, 211, 238, 0.38);
+      flex-shrink: 0;
+    }
+    .vpn-profile-card.card-bypass-disabled {
+      opacity: 0.45;
+      filter: grayscale(0.4);
+    }
+    .vpn-profile-card.card-bypass-disabled .btn-connect {
+      pointer-events: none;
+      cursor: not-allowed;
+    }
+    .bypass-offer-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 0 0 10px 0;
+      padding: 10px 14px;
+      border-radius: 11px;
+      background: linear-gradient(135deg, rgba(6, 182, 212, 0.14), rgba(15, 23, 42, 0.92));
+      border: 1px solid rgba(34, 211, 238, 0.36);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+    }
+    .bypass-offer-banner.show {
+      display: flex;
+    }
+    .bypass-offer-text {
+      font-size: 12px;
+      color: #e2e8f0;
+      line-height: 1.4;
+    }
+    .bypass-offer-title {
+      font-weight: 700;
+      color: #67e8f9;
+      margin-bottom: 2px;
+    }
+    .bypass-offer-actions {
+      display: flex;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
     /* Card Details Row */
     .card-details-row {
       display: flex;
@@ -2734,7 +2823,7 @@
           <div class="brand-text-col">
             <div class="brand-title-row">
               <span class="brand-name">БобрДобр VPN</span>
-              <span class="version-badge" id="app-ver-badge" title="Нажмите для проверки обновлений">v1.3.3</span>
+              <span class="version-badge" id="app-ver-badge" title="Нажмите для проверки обновлений">v1.4.0</span>
               <span class="update-badge" id="app-update-badge" style="display:none;" onclick="openModal('update-modal')">🚀 Обновление</span>
             </div>
           </div>
@@ -2778,6 +2867,28 @@
     <!-- =======================================================
          2. Central Scrollable Profile Area
          ======================================================= -->
+    <!-- Режим обхода ограничений: предложение при недоступности прямого подключения -->
+    <div class="bypass-offer-banner" id="bypass-offer-banner">
+      <div class="bypass-offer-text">
+        <div class="bypass-offer-title">Режим обхода ограничений</div>
+        <div id="bypass-offer-message">Прямое подключение сейчас недоступно. Можно переключиться на резервный канал.</div>
+      </div>
+      <div class="bypass-offer-actions">
+        <button class="btn btn-xs" id="btn-bypass-offer-accept" style="background:linear-gradient(135deg,#22d3ee,#06b6d4); color:#0f172a; font-weight:700; border:none;">Включить обход</button>
+        <button class="btn btn-xs" id="btn-bypass-offer-dismiss">Позже</button>
+      </div>
+    </div>
+
+    <div class="bypass-offer-banner" id="bypass-enabled-banner">
+      <div class="bypass-offer-text">
+        <div class="bypass-offer-title">Режим обхода включён</div>
+        <div>Для подключения доступны только профили OpenConnect. Отключение обхода не прервёт текущий VPN.</div>
+      </div>
+      <div class="bypass-offer-actions">
+        <button type="button" class="btn btn-xs" id="btn-bypass-disable">Отключить обход</button>
+      </div>
+    </div>
+
     <div class="profiles-scroll-area" id="profile-list-container">
       <div class="empty-profiles-box">
         <svg viewBox="0 0 64 64" width="48" height="48" style="opacity: 0.35;" xmlns="http://www.w3.org/2000/svg">
@@ -2814,7 +2925,7 @@
       </div>
       <div class="logs-content" id="logs-console">
         <div class="log-row" data-tag="БОБР">
-          <span class="log-time">00:00:00</span> <span class="tag-bobr">[БОБР]</span> Гидросистема БобрДобр VPN v1.3.3 готова к работе.
+          <span class="log-time">00:00:00</span> <span class="tag-bobr">[БОБР]</span> Гидросистема БобрДобр VPN v1.4.0 готова к работе.
         </div>
       </div>
       <div class="logs-empty-state" id="logs-empty-filter" style="display:none;">
@@ -3237,7 +3348,7 @@
             </div>
 
             <div class="info-callout" style="border-color:rgba(16,185,129,0.3); background:rgba(16,185,129,0.08);">
-              <strong style="color:#34d399;">Защита от утечек DNS (KillSwitch):</strong> Встроенная сетевая защита изолирует DNS-запросы и предотвращает передачу вашего реального IP оператору связи при падении туннеля.
+              При отключении VPN Windows может использовать обычное подключение и системный DNS.
             </div>
           </div>
 
@@ -3458,7 +3569,7 @@
           </div>
 
           <div class="info-callout" style="border-color:rgba(16,185,129,0.3); background:rgba(16,185,129,0.08);">
-            <strong style="color:#34d399;">Защита от утечек DNS (KillSwitch):</strong> Встроенная сетевая защита изолирует DNS-запросы и предотвращает передачу вашего реального IP оператору связи при падении туннеля.
+            При отключении VPN Windows может использовать обычное подключение и системный DNS.
           </div>
         </div>
 
@@ -3512,7 +3623,7 @@
         <div class="sub-section-card" style="padding: 14px;">
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
             <div style="font-weight:700; color:#fff; font-size:13px;" id="update-release-title">Список изменений</div>
-            <span style="font-size:11px; color:#38bdf8; background:rgba(6,182,212,0.15); padding:2px 8px; border-radius:4px; border:1px solid rgba(6,182,212,0.3);" id="update-release-tag">v1.3.3</span>
+            <span style="font-size:11px; color:#38bdf8; background:rgba(6,182,212,0.15); padding:2px 8px; border-radius:4px; border:1px solid rgba(6,182,212,0.3);" id="update-release-tag">v1.4.0</span>
           </div>
           <div id="update-release-desc" style="white-space: pre-wrap; word-break: break-word; line-height: 1.5; font-size: 12px; color: #cbd5e1; max-height: 220px; overflow-y: auto; background: rgba(10, 15, 20, 0.4); padding: 10px 12px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.05);">Описание изменений...</div>
         </div>
@@ -3596,6 +3707,23 @@
           </div>
         </div>
 
+        <!-- Секция: Режим обхода ограничений -->
+        <div class="sub-section-card" id="settings-bypass-card">
+          <div class="sub-section-header">
+            <span class="sub-section-title">Режим обхода ограничений</span>
+          </div>
+          <div style="display:flex; flex-direction:column; gap:8px; margin-top:8px;">
+            <div class="bypass-segment" id="bypass-mode-segment">
+              <button type="button" class="bypass-seg-btn active" data-mode="auto" onclick="selectBypassMode('auto')">Авто</button>
+              <button type="button" class="bypass-seg-btn" data-mode="on" onclick="selectBypassMode('on')">Вкл</button>
+              <button type="button" class="bypass-seg-btn" data-mode="off" onclick="selectBypassMode('off')">Выкл</button>
+            </div>
+            <div id="bypass-mode-hint" style="font-size:11px; color:var(--text-muted); line-height:1.4;">
+              Авто — при недоступности прямого подключения предлагает переключиться на резервный канал.
+            </div>
+          </div>
+        </div>
+
         <!-- Секция: Поведение кнопки закрытия -->
         <div class="sub-section-card">
           <div class="sub-section-header">
@@ -3641,7 +3769,7 @@
           <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; padding-top:10px; border-top:1px solid rgba(255,255,255,0.06);">
             <div>
               <div style="font-size:11.5px; color:#fff; font-weight:700;">Версия программы:</div>
-              <div style="font-size:11px; color:var(--text-muted);">БобрДобр VPN v1.3.3 (Go Native Engine)</div>
+              <div style="font-size:11px; color:var(--text-muted);">БобрДобр VPN v1.4.0 (Go Native Engine)</div>
             </div>
             <button class="btn btn-xs" onclick="showToast('Проверка обновлений на сервере...', 'info', 2000, null, null, 'update'); callGo('checkUpdate')">🔄 Проверить обновления</button>
           </div>
@@ -3730,6 +3858,15 @@
       connectedProfileId: "",
       profiles: [],
       subscription: null,
+      bypass: {
+        hasSubscription: false,
+        hasOpenConnect: false,
+        bypassAvailable: false,
+        bypassMode: "auto",
+        bypassActive: false,
+        networkState: "unknown"
+      },
+      pendingBypassMode: "auto",
       activeProtocol: "amneziawg",
       activeProto: "amneziawg",
       activeAdapter: "bobr0",
@@ -4052,10 +4189,57 @@
         notifications: notifications,
         check_updates: checkUpdates,
         close_action: closeAction,
-        silent_tray: silentTray
+        silent_tray: silentTray,
+        bypass_mode: appState.pendingBypassMode || "auto"
       });
       closeModal("settings-modal");
     };
+
+    function selectBypassMode(mode) {
+      const normalized = (mode === "on" || mode === "off") ? mode : "auto";
+      appState.pendingBypassMode = normalized;
+      const btns = document.querySelectorAll("#bypass-mode-segment .bypass-seg-btn");
+      btns.forEach(b => b.classList.toggle("active", b.dataset.mode === normalized));
+    }
+
+    function updateBypassSettingsUI() {
+      const seg = document.getElementById("bypass-mode-segment");
+      const hint = document.getElementById("bypass-mode-hint");
+      const b = appState.bypass || {};
+      const enabled = !!b.hasSubscription;
+      document.getElementById("bypass-enabled-banner").classList.toggle("show", b.bypassMode === "on");
+      if (b.bypassMode !== "auto") document.getElementById("bypass-offer-banner").classList.remove("show");
+      if (seg) {
+        seg.classList.toggle("disabled", !enabled);
+      }
+      selectBypassMode((appState.settings && appState.settings.bypass_mode) || b.bypassMode || "auto");
+      if (hint) {
+        if (!enabled) {
+          hint.textContent = "Доступно при добавленной подписке.";
+        } else if (!b.bypassAvailable) {
+          hint.textContent = "Резервный канал для текущей подписки пока не настроен.";
+        } else {
+          hint.textContent = "Авто — проверка сети в фоне без задержки обычного запуска. Вкл — резервный канал (только OpenConnect). Выкл — только прямое подключение.";
+        }
+      }
+    }
+
+    const btnBypassAccept = document.getElementById("btn-bypass-offer-accept");
+    document.getElementById("btn-bypass-disable").onclick = () => callGo("disableBypass");
+    if (btnBypassAccept) {
+      btnBypassAccept.onclick = () => {
+        const banner = document.getElementById("bypass-offer-banner");
+        if (banner) banner.classList.remove("show");
+        callGo("enableBypass");
+      };
+    }
+    const btnBypassDismiss = document.getElementById("btn-bypass-offer-dismiss");
+    if (btnBypassDismiss) {
+      btnBypassDismiss.onclick = () => {
+        const banner = document.getElementById("bypass-offer-banner");
+        if (banner) banner.classList.remove("show");
+      };
+    }
 
     // Sync sub action
     document.getElementById("btn-sync-sub-action").onclick = () => {
@@ -5090,7 +5274,7 @@
 
     function escapeHtml(str) {
       if (!str) return "";
-      return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
     }
 
     // Timer Formatter
@@ -5252,8 +5436,9 @@
             ${bypassBadgeHtml}
             <span style="color:var(--text-muted); font-size:11px; margin-left:8px;">🌐 <span class="val-endpoint" title="${escapeHtml(endpointText)}" style="max-width:180px;">${escapeHtml(endpointText)}</span></span>
           </div>
-          <button class="btn btn-xs btn-danger-xs" onclick="handleDeleteClick('${p.id}')">🗑️ Удалить</button>
+          <button class="btn btn-xs btn-danger-xs">🗑️ Удалить</button>
         `;
+        subRow.querySelector('button').onclick = () => handleDeleteClick(p.id);
         subListContainer.appendChild(subRow);
       });
     }
@@ -5383,6 +5568,10 @@
         const isConnecting = (p.id === (appState.activeProfileId || activeId)) && (appState.status === "connecting");
 
         const isSub = isSubscriptionProfile(p);
+        const bypassForcedOn = !!(appState.bypass && appState.bypass.hasSubscription && appState.bypass.bypassMode === "on");
+        const bypassActiveNow = !!(appState.bypass && appState.bypass.bypassActive);
+        const isBypassDisabledCard = bypassForcedOn && p.protocol !== "openconnect" && !isConnected && !isConnecting;
+        const showBypassBadge = p.protocol === "openconnect" && ((isConnected || isConnecting) && bypassActiveNow || (bypassForcedOn && appState.bypass.hasSubscription));
         const subStatus = isSub ? ((appState.subscription && appState.subscription.status) || (appState.settings && appState.settings.subscription_status) || "") : "";
         const isBlocked = isSub && subStatus === "blocked";
         const isRevoked = isSub && subStatus === "revoked";
@@ -5433,9 +5622,9 @@
           if (!connectingStartTime) {
             connectingStartTime = performance.now();
           }
-          statusBadgeText = "⏳ Подключение...";
+          statusBadgeText = `⏳ ${appState.healthLabel || "Подключение..."}`;
           statusBadgeClass = "connecting";
-          btnText = "Подключение...";
+          btnText = appState.healthLabel ? "Отключить" : "Подключение...";
           btnClass = "btn-secondary";
         } else if (isBlocked) {
           statusBadgeText = "🚫 Заблокировано";
@@ -5461,6 +5650,9 @@
         } else if (isFrozen) {
           cardFrozenClass = " card-frozen";
         }
+        if (isBypassDisabledCard) {
+          cardFrozenClass += " card-bypass-disabled";
+        }
 
         let badgeHtml = "";
         if (isBlocked) {
@@ -5484,12 +5676,13 @@
               </span>
               ${isSub ? `<span class="sub-badge">${subIconSvg}<span>sub</span></span>` : ""}
               ${modeBadgeHtml}
+              ${showBypassBadge ? `<span class="bypass-badge" title="Используется резервный канал">ОБХОД</span>` : ""}
               <span class="profile-name-text" title="${escapeHtml(p.name)}">${escapeHtml(p.name)}</span>
               ${badgeHtml}
             </div>
             <div class="card-actions-group">
               <span class="card-status-badge ${statusBadgeClass}">${statusBadgeText}</span>
-              <button class="btn ${btnClass}" onclick="event.stopPropagation(); handleToggleClick('${p.id}')">
+              <button class="btn ${btnClass}" data-action="toggle" ${isBypassDisabledCard ? 'disabled title="В режиме обхода доступны только подключения OpenConnect"' : ''}>
                 ${btnText}
               </button>
             </div>
@@ -5502,13 +5695,16 @@
               ${bypassBadgeHtml}
             </div>
             <div class="card-mgmt-btns">
-              <button class="btn btn-xs" onclick="event.stopPropagation(); openEditProfileModal('${p.id}')">⚙ <span>Настройки</span></button>
-              <button class="btn btn-xs btn-danger-xs" onclick="event.stopPropagation(); handleDeleteClick('${p.id}')">🗑 Удалить</button>
+              <button class="btn btn-xs" data-action="edit">⚙ <span>Настройки</span></button>
+              <button class="btn btn-xs btn-danger-xs" data-action="delete">🗑 Удалить</button>
             </div>
           </div>
         `;
 
         // Note: card body is non-clickable; connections & actions happen via explicit buttons
+        card.querySelector('[data-action="toggle"]').onclick = () => handleToggleClick(p.id);
+        card.querySelector('[data-action="edit"]').onclick = () => openEditProfileModal(p.id);
+        card.querySelector('[data-action="delete"]').onclick = () => handleDeleteClick(p.id);
         container.appendChild(card);
       });
 
@@ -5525,7 +5721,7 @@
 
     // Toggle Connect/Disconnect Button Handler
     function handleToggleClick(id) {
-      const isCurrentConnected = (appState.status === "connected") && ((appState.connectedProfileId && appState.connectedProfileId === id) || (appState.activeProfileId === id));
+      const isCurrentConnected = (appState.status === "connected" || appState.healthLabel) && (appState.connectedProfileId === id || appState.activeProfileId === id);
       if (isCurrentConnected) {
         clearTimeout(connectingFinishTimeout);
         updateDockState("connecting", "Остановка гидротурбины...", "");
@@ -5561,6 +5757,7 @@
       const isSwitching = (appState.status === "connected" || appState.status === "connecting");
       connectingStartTime = performance.now();
       clearTimeout(connectingFinishTimeout);
+      appState.healthLabel = "";
       appState.status = "connecting";
       appState.activeProfileId = id;
       appState.connectedProfileId = "";
@@ -5680,8 +5877,13 @@
         }
 
         if (dockSubtext) {
-          dockSubtext.textContent = "Трафик зашифрован";
-          dockSubtext.title = "Речной трафик надёжно защищён плотиной.";
+          if (appState.bypass && appState.bypass.bypassActive) {
+            dockSubtext.textContent = "РЕЖИМ ОБХОДА • OPENCONNECT";
+            dockSubtext.title = "Соединение работает через резервный канал.";
+          } else {
+            dockSubtext.textContent = "Трафик зашифрован";
+            dockSubtext.title = "Речной трафик надёжно защищён плотиной.";
+          }
         }
 
         if (!appState.timerInterval) {
@@ -5693,15 +5895,19 @@
           }, 1000);
         }
       } else if (status === "connecting") {
-        if (headerText) headerText.textContent = "Подключение...";
-        if (dockPillText) dockPillText.textContent = "Подключение...";
+        if (headerText) headerText.textContent = appState.healthLabel || "Подключение...";
+        if (dockPillText) dockPillText.textContent = appState.healthLabel || "Подключение...";
 
         if (tunnelChip) tunnelChip.className = "active-tunnel-chip";
         if (tunnelName) tunnelName.textContent = activeProfileName ? activeProfileName : "Подключение...";
         if (tunnelAdapter) tunnelAdapter.style.display = "none";
 
         if (dockSubtext) {
-          dockSubtext.textContent = "Рукопожатие...";
+          if (appState.bypass && appState.bypass.bypassActive) {
+            dockSubtext.textContent = "РЕЖИМ ОБХОДА • OPENCONNECT";
+          } else {
+            dockSubtext.textContent = "Рукопожатие...";
+          }
           dockSubtext.title = message || "Инициализация адаптера и рукопожатие...";
         }
       } else if (status === "error") {
@@ -6241,15 +6447,23 @@
 
         case "stateChange": {
           const prevStatus = appState.status;
-          appState.status = data.status || "disconnected";
+          const healthLabels = { checking: "Проверка связи...", recovering: "Восстановление..." };
+          appState.healthLabel = healthLabels[data.status] || "";
+          appState.status = appState.healthLabel ? "connecting" : (data.status || "disconnected");
           if (data.adapter) {
             appState.activeAdapter = data.adapter;
           }
           if (data.profileId) {
             appState.activeProfileId = data.profileId;
           }
+          if (typeof data.bypassActive === "boolean") {
+            if (!appState.bypass) appState.bypass = {};
+            appState.bypass.bypassActive = data.bypassActive;
+          }
           if (appState.status === "connected") {
             appState.connectedProfileId = data.profileId || appState.activeProfileId;
+            const offerBanner = document.getElementById("bypass-offer-banner");
+            if (offerBanner) offerBanner.classList.remove("show");
           } else if (appState.status === "disconnected") {
             appState.connectedProfileId = "";
           }
@@ -6536,22 +6750,41 @@
             if (data.error) {
               showToast(`Ошибка проверки обновлений: ${data.error}`, "error", 5000, null, null, "update");
             } else {
-              const ver = data.latest ? (data.latest.startsWith("v") ? data.latest : "v" + data.latest) : "v1.3.3";
+              const ver = data.latest ? (data.latest.startsWith("v") ? data.latest : "v" + data.latest) : "v1.4.0";
               showToast(`У вас установлена актуальная версия БобрДобр VPN (${ver})`, "success", 4000, null, null, "update");
             }
           }
           break;
 
+        case "bypassStatusUpdated":
+          appState.bypass = Object.assign({}, appState.bypass || {}, data || {});
+          updateBypassSettingsUI();
+          renderProfiles(appState.profiles, appState.connectedProfileId || appState.activeProfileId);
+          if (appState.status === "connected" || appState.status === "connecting") {
+            const p = (appState.profiles || []).find(x => x.id === (appState.connectedProfileId || appState.activeProfileId));
+            updateDockState(appState.status, "", p ? p.name : "", appState.activeAdapter, appState.activeProtocol);
+          }
+          break;
+
+        case "bypassOffer": {
+          if (appState.status === "connected" || appState.bypass.bypassMode !== "auto") break;
+          const banner = document.getElementById("bypass-offer-banner");
+          const msgEl = document.getElementById("bypass-offer-message");
+          if (msgEl && data.message) msgEl.textContent = data.message;
+          if (banner) banner.classList.add("show");
+          break;
+        }
+
         case "ready": {
           const appVerEl = document.getElementById("app-ver-badge");
-          if (appVerEl) appVerEl.textContent = "v1.3.3";
+          if (appVerEl) appVerEl.textContent = "v1.4.0";
           break;
         }
 
         case "settingsLoaded":
           {
             const appVerEl = document.getElementById("app-ver-badge");
-            if (appVerEl) appVerEl.textContent = "v1.3.3";
+            if (appVerEl) appVerEl.textContent = "v1.4.0";
           }
           if (data) {
             appState.settings = data;
@@ -6573,6 +6806,11 @@
               if (elTray) elTray.checked = true;
             }
             updateCloseActionUI();
+            if (data.bypass_mode) {
+              if (!appState.bypass) appState.bypass = {};
+              appState.bypass.bypassMode = data.bypass_mode;
+            }
+            updateBypassSettingsUI();
             if (data.subscription_status) {
               if (!appState.subscription) appState.subscription = {};
               appState.subscription.status = data.subscription_status;
@@ -6648,7 +6886,7 @@
       const btn = document.getElementById("btn-start-update");
       btn.disabled = true;
       btn.textContent = "Инициализация загрузки...";
-      callGo("downloadUpdate", { url: latestUpdateUrl });
+      callGo("downloadUpdate");
     };
 
     // Drag and Drop for .conf textareas
@@ -6689,7 +6927,7 @@
       if (typeof window.nativeBridgeCall === "function") {
         bridgeReady = true;
         const appVerEl = document.getElementById("app-ver-badge");
-        if (appVerEl) appVerEl.textContent = "v1.3.3";
+        if (appVerEl) appVerEl.textContent = "v1.4.0";
         callGo("ready");
       } else {
         setTimeout(initBridge, 60);

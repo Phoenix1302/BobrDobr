@@ -2,6 +2,8 @@ package updater
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -26,7 +27,7 @@ var (
 
 const (
 	DefaultGitHubRepo = "Phoenix1302/BobrDobr"
-	UserAgent         = "BobrDobr-Updater/1.3.3"
+	UserAgent         = "BobrDobr-Updater/1.4.0"
 )
 
 // ReleaseInfo holds metadata for a published application release.
@@ -38,27 +39,34 @@ type ReleaseInfo struct {
 	DownloadURL string    `json:"download_url"`
 	HTMLURL     string    `json:"html_url"`
 	AssetSize   int64     `json:"asset_size"`
+	Digest      string    `json:"-"`
 	PublishedAt time.Time `json:"published_at"`
 }
 
 // GitHubReleaseJSON represents the payload from GitHub Releases API.
 type GitHubReleaseJSON struct {
-	TagName     string `json:"tag_name"`
-	Name        string `json:"name"`
-	Body        string `json:"body"`
-	HTMLURL     string `json:"html_url"`
-	PublishedAt string `json:"published_at"`
-	Assets      []struct {
-		Name               string `json:"name"`
-		BrowserDownloadURL string `json:"browser_download_url"`
-		Size               int64  `json:"size"`
-	} `json:"assets"`
+	TagName     string         `json:"tag_name"`
+	Name        string         `json:"name"`
+	Body        string         `json:"body"`
+	HTMLURL     string         `json:"html_url"`
+	PublishedAt string         `json:"published_at"`
+	Assets      []releaseAsset `json:"assets"`
+}
+
+type releaseAsset struct {
+	Name               string `json:"name"`
+	BrowserDownloadURL string `json:"browser_download_url"`
+	Size               int64  `json:"size"`
+	Digest             string `json:"digest"`
 }
 
 // CompareVersions returns:
-//  1 if v1 > v2
+//
+//	1 if v1 > v2
+//
 // -1 if v1 < v2
-//  0 if v1 == v2
+//
+//	0 if v1 == v2
 func CompareVersions(v1, v2 string) int {
 	cleanV1 := strings.TrimLeft(strings.TrimSpace(v1), "vV")
 	cleanV2 := strings.TrimLeft(strings.TrimSpace(v2), "vV")
@@ -135,29 +143,22 @@ func CheckUpdate(ctx context.Context, repo, currentVersion string) (*ReleaseInfo
 	}
 
 	var ghRelease GitHubReleaseJSON
-	if err := json.NewDecoder(resp.Body).Decode(&ghRelease); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&ghRelease); err != nil {
 		return nil, false, fmt.Errorf("failed to parse release metadata: %w", err)
 	}
 
 	var installerURL string
 	var assetSize int64
+	var digest string
 
-	// Search for BobrDobr-Setup.exe or any .exe asset
+	// Only accept the installer published for this release, not a worker or helper.
 	for _, asset := range ghRelease.Assets {
 		lower := strings.ToLower(asset.Name)
-		if strings.Contains(lower, "setup") && strings.HasSuffix(lower, ".exe") {
+		if lower == "bobrdobr-setup.exe" || lower == "bobrdobr-setup-v"+strings.ToLower(strings.TrimLeft(ghRelease.TagName, "vV"))+".exe" {
 			installerURL = asset.BrowserDownloadURL
 			assetSize = asset.Size
+			digest = asset.Digest
 			break
-		}
-	}
-	if installerURL == "" {
-		for _, asset := range ghRelease.Assets {
-			if strings.HasSuffix(strings.ToLower(asset.Name), ".exe") {
-				installerURL = asset.BrowserDownloadURL
-				assetSize = asset.Size
-				break
-			}
 		}
 	}
 
@@ -177,6 +178,7 @@ func CheckUpdate(ctx context.Context, repo, currentVersion string) (*ReleaseInfo
 		DownloadURL: installerURL,
 		HTMLURL:     htmlURL,
 		AssetSize:   assetSize,
+		Digest:      digest,
 		PublishedAt: pubTime,
 	}
 
@@ -241,9 +243,21 @@ func CleanupOldInstallers() error {
 }
 
 // DownloadInstaller downloads the installer file to a local updates folder with progress reporting.
-func DownloadInstaller(ctx context.Context, downloadURL string, progressFn func(percent int)) (string, error) {
-	if downloadURL == "" {
+func DownloadInstaller(ctx context.Context, release *ReleaseInfo, progressFn func(percent int)) (string, error) {
+	if release == nil || release.DownloadURL == "" {
 		return "", ErrNoInstallerAsset
+	}
+	u, err := url.Parse(release.DownloadURL)
+	if err != nil || u.Scheme != "https" || u.Host != "github.com" || u.User != nil || !strings.HasPrefix(u.Path, "/"+DefaultGitHubRepo+"/releases/download/") {
+		return "", errors.New("invalid release asset URL")
+	}
+	return download(ctx, release, progressFn)
+}
+
+func download(ctx context.Context, release *ReleaseInfo, progressFn func(int)) (string, error) {
+	digest, ok := strings.CutPrefix(release.Digest, "sha256:")
+	if _, err := hex.DecodeString(digest); !ok || len(digest) != sha256.Size*2 || err != nil || release.AssetSize <= 0 || release.AssetSize > 256<<20 {
+		return "", errors.New("release lacks valid size or SHA-256; installation cancelled")
 	}
 
 	updatesDir := GetUpdatesDir()
@@ -251,27 +265,7 @@ func DownloadInstaller(ctx context.Context, downloadURL string, progressFn func(
 		return "", fmt.Errorf("failed to create updates directory: %w", err)
 	}
 
-	// Purge any stale download files
-	_ = CleanupOldInstallers()
-
-	fileName := "BobrDobr-Setup.exe"
-	if parsed, err := url.Parse(downloadURL); err == nil && parsed.Path != "" {
-		base := path.Base(parsed.Path)
-		if strings.HasSuffix(strings.ToLower(base), ".exe") {
-			fileName = base
-		}
-		if fileName == "BobrDobr-Setup.exe" {
-			re := regexp.MustCompile(`/v?(\d+\.\d+(\.\d+)?)`)
-			if matches := re.FindStringSubmatch(parsed.Path); len(matches) > 1 {
-				fileName = fmt.Sprintf("BobrDobr-Setup-v%s.exe", matches[1])
-			}
-		}
-	}
-
-	installerPath := filepath.Join(updatesDir, fileName)
-	tempPath := installerPath + ".tmp"
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, release.DownloadURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to create download request: %w", err)
 	}
@@ -288,16 +282,20 @@ func DownloadInstaller(ctx context.Context, downloadURL string, progressFn func(
 		return "", fmt.Errorf("download server returned HTTP %d", resp.StatusCode)
 	}
 
-	out, err := os.OpenFile(tempPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	out, err := os.CreateTemp(updatesDir, "BobrDobr-Setup-*.tmp")
 	if err != nil {
 		return "", fmt.Errorf("failed to create temporary download file: %w", err)
 	}
 
+	tempPath := out.Name()
+	defer os.Remove(tempPath)
+	defer out.Close()
+	hash := sha256.New()
 	if progressFn != nil {
 		progressFn(0)
 	}
 
-	totalBytes := resp.ContentLength
+	totalBytes := release.AssetSize
 	var downloaded int64
 	buf := make([]byte, 32*1024)
 	lastReportedPercent := 0
@@ -313,6 +311,10 @@ func DownloadInstaller(ctx context.Context, downloadURL string, progressFn func(
 
 		n, rErr := resp.Body.Read(buf)
 		if n > 0 {
+			if downloaded+int64(n) > totalBytes {
+				return "", errors.New("installer exceeds release size")
+			}
+			hash.Write(buf[:n])
 			if _, wErr := out.Write(buf[:n]); wErr != nil {
 				out.Close()
 				_ = os.Remove(tempPath)
@@ -347,7 +349,10 @@ func DownloadInstaller(ctx context.Context, downloadURL string, progressFn func(
 		return "", fmt.Errorf("failed to close downloaded file: %w", err)
 	}
 
-	_ = os.Remove(installerPath)
+	if downloaded != totalBytes || !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), digest) {
+		return "", errors.New("installer failed release integrity check")
+	}
+	installerPath := strings.TrimSuffix(tempPath, ".tmp") + ".exe"
 	if err := os.Rename(tempPath, installerPath); err != nil {
 		return "", fmt.Errorf("failed to finalize installer file: %w", err)
 	}
@@ -360,9 +365,19 @@ func DownloadInstaller(ctx context.Context, downloadURL string, progressFn func(
 }
 
 // LaunchInstallerAndExit executes the installer in upgrade mode and terminates the running client.
-func LaunchInstallerAndExit(installerPath string, silent bool) error {
-	if _, err := os.Stat(installerPath); err != nil {
-		return fmt.Errorf("installer file not found: %w", err)
+func LaunchInstallerAndExit(installerPath string, release *ReleaseInfo, silent bool) error {
+	f, err := openInstaller(installerPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if release == nil || release.AssetSize <= 0 || release.AssetSize > 256<<20 {
+		return errors.New("invalid installer size")
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, release.AssetSize+1))
+	if err != nil || n != release.AssetSize || !strings.EqualFold(fmt.Sprintf("sha256:%x", h.Sum(nil)), release.Digest) {
+		return errors.New("installer changed before launch")
 	}
 
 	args := []string{"/UPDATE"}

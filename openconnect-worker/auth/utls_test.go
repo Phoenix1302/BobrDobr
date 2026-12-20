@@ -3,6 +3,8 @@ package auth
 import (
 	"bufio"
 	"context"
+	stdtls "crypto/tls"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -89,4 +91,26 @@ func TestUtlsHandshakeAndAlpn(t *testing.T) {
 	}
 
 	t.Logf("Successfully established uTLS connection with Chrome fingerprint and http/1.1 ALPN!")
+}
+
+func TestBackupHandshakePastDirectDeadline(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.NotFoundHandler())
+	server.TLS = &stdtls.Config{GetConfigForClient: func(*stdtls.ClientHelloInfo) (*stdtls.Config, error) {
+		time.Sleep(11 * time.Second) // deliberately exceed the direct TLS deadline
+		return nil, nil
+	}}
+	server.StartTLS()
+	defer server.Close()
+	p := Profile{Host: "example.com", DialAddr: server.Listener.Addr().String()}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	conn, err := p.DialTLS(ctx, true) // local test server's self-signed certificate
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	cancel()
+	if _, err := p.DialTLS(ctx, true); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancelled startup, got %v", err)
+	}
 }

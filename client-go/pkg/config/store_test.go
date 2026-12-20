@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -294,6 +295,27 @@ func TestStoreFailsWhenBothFilesCorrupted(t *testing.T) {
 	}
 }
 
+func TestFailedSavePreservesCommittedSettings(t *testing.T) {
+	s, err := NewStore(filepath.Join(t.TempDir(), "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, _ := s.GetSettings()
+	if err := s.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	s.tmpPath = filepath.Join(s.filePath, "not-a-directory")
+	changed := settings
+	changed.AutoStart = !settings.AutoStart
+	if err := s.SaveSettings(changed); err == nil {
+		t.Fatal("expected write failure")
+	}
+	got, _ := s.GetSettings()
+	if got != settings {
+		t.Fatal("uncommitted settings became visible")
+	}
+}
+
 func TestValidationEdgeCases(t *testing.T) {
 	key := testWGKey()
 
@@ -527,8 +549,16 @@ func TestPlaintextAndLegacyConfigMigration(t *testing.T) {
 	}
 	fileBytes, _ := os.ReadFile(plainPath)
 	var envelope StorageEnvelope
-	if err := json.Unmarshal(fileBytes, &envelope); err != nil || envelope.Encryption != EncryptionAES256GCM {
+	want := EncryptionAES256GCM
+	if runtime.GOOS == "windows" {
+		want = EncryptionDPAPI
+	}
+	if err := json.Unmarshal(fileBytes, &envelope); err != nil || envelope.Encryption != want {
 		t.Fatalf("expected file to be re-saved as encrypted envelope, got: %s", string(fileBytes))
+	}
+	backup, err := os.ReadFile(plainPath + ".bak")
+	if err != nil || json.Unmarshal(backup, &envelope) != nil || envelope.Encryption != want {
+		t.Fatal("plaintext migration did not produce an encrypted backup")
 	}
 
 	// 2. Legacy Python settings.json migration

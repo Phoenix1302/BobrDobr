@@ -2,7 +2,9 @@ package updater
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,11 +46,7 @@ func TestCheckUpdate_WithMockServer(t *testing.T) {
 		Body:        "- Новая плотина\n- Оптимизация сети",
 		HTMLURL:     "https://github.com/Phoenix1302/BobrDobr/releases/tag/v1.3.0",
 		PublishedAt: "2026-11-05T20:00:00Z",
-		Assets: []struct {
-			Name               string `json:"name"`
-			BrowserDownloadURL string `json:"browser_download_url"`
-			Size               int64  `json:"size"`
-		}{
+		Assets: []releaseAsset{
 			{
 				Name:               "BobrDobr-Setup.exe",
 				BrowserDownloadURL: "https://example.com/download/BobrDobr-Setup.exe",
@@ -104,11 +102,20 @@ func TestDownloadInstaller_WithMockServer(t *testing.T) {
 		recordedProgress = append(recordedProgress, pct)
 	}
 
-	path, err := DownloadInstaller(context.Background(), ts.URL, progressFn)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	release := ReleaseInfo{DownloadURL: ts.URL, AssetSize: int64(len(dummyPayload)), Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(dummyPayload))}
+	if _, err := DownloadInstaller(context.Background(), &release, nil); err == nil {
+		t.Fatal("accepted non-release URL")
+	}
+	path, err := download(context.Background(), &release, progressFn)
 	if err != nil {
 		t.Fatalf("DownloadInstaller failed: %v", err)
 	}
 	defer os.Remove(path)
+	release.Digest = "sha256:" + strings.Repeat("0", 64)
+	if _, err := download(context.Background(), &release, nil); err == nil {
+		t.Fatal("accepted digest mismatch")
+	}
 
 	content, err := os.ReadFile(path)
 	if err != nil {
@@ -130,11 +137,7 @@ func TestCheckUpdate_EndToEnd(t *testing.T) {
 		Name:        "BobrDobr VPN 1.4.0 Major Release",
 		Body:        "Feature updates and security fixes",
 		PublishedAt: "2026-11-05T21:00:00Z",
-		Assets: []struct {
-			Name               string `json:"name"`
-			BrowserDownloadURL string `json:"browser_download_url"`
-			Size               int64  `json:"size"`
-		}{
+		Assets: []releaseAsset{
 			{
 				Name:               "BobrDobr-Setup.exe",
 				BrowserDownloadURL: "https://example.com/BobrDobr-Setup.exe",
@@ -163,6 +166,7 @@ func TestCheckUpdate_EndToEnd(t *testing.T) {
 }
 
 func TestCleanupOldInstallers(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
 	updatesDir := GetUpdatesDir()
 	_ = os.MkdirAll(updatesDir, 0755)
 

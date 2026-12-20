@@ -40,6 +40,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+if (-not $Uninstall) { throw "Legacy project trust must not be installed. Use a trusted replacement signing identity." }
+
 if (-not $CertsDir) {
     $CertsDir = Join-Path $PSScriptRoot "..\certs"
 }

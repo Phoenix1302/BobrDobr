@@ -30,5 +30,8 @@ Thumbs.db
 .idea/
 
 # Local deployment scripts containing secrets
+*.pfx
+*.p12
+*.local.json
 scripts/*.ps1
 

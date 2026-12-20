@@ -17,7 +17,7 @@
 #endif
 
 #ifndef AppVersion
-  #define AppVersion "1.3.3"
+  #define AppVersion "1.4.0"
 #endif
 
 #ifndef AppPublisher
@@ -229,8 +229,6 @@ Root: HKA; Subkey: "Software\Classes\bobrdobr\shell\open\command"; ValueType: st
 
 [Run]
 ; Register BobrDobr Root CA into Trusted Root Certification Authorities and Code Signing into Trusted Publishers
-Filename: "{sys}\certutil.exe"; Parameters: "-addstore -f Root ""{app}\certs\BobrDobr-RootCA.cer"""; Flags: runhidden
-Filename: "{sys}\certutil.exe"; Parameters: "-addstore -f TrustedPublisher ""{app}\certs\BobrDobr-CodeSign.cer"""; Flags: runhidden
 ; Whitelist VPN core daemons in Windows Firewall to prevent any firewall prompt popups
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""BobrDobr AmneziaWG"" dir=in action=allow program=""{app}\bin\amneziawg-go.exe"" enable=yes profile=any"; Flags: runhidden
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""BobrDobr OpenConnect"" dir=in action=allow program=""{app}\bin\openconnect-worker.exe"" enable=yes profile=any"; Flags: runhidden

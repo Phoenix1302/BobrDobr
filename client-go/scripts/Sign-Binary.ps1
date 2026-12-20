@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Signs Windows executables and installers using Authenticode with RFC 3161 timestamping.
 
@@ -12,10 +12,10 @@
     Path(s) to executable or installer files to sign. Accepts pipeline input and wildcards.
 
 .PARAMETER CertPath
-    Path to the Code Signing PFX certificate. Default: client-go/certs/BobrDobr-CodeSign.pfx.
+    Path to the replacement Code Signing PFX. Defaults to BOBR_SIGN_CERT_PATH.
 
 .PARAMETER Password
-    Password for the PFX file. Default: BobrDobr2026!SecureKey.
+    Password from BOBR_SIGN_PASSWORD (no built-in default).
 
 .PARAMETER TimestampServer
     Primary RFC 3161 Timestamp URL. Default: http://timestamp.digicert.com.
@@ -36,7 +36,7 @@ param(
     [string[]]$FilePath,
 
     [string]$CertPath,
-    [string]$Password = "BobrDobr2026!SecureKey",
+    [string]$Password = $env:BOBR_SIGN_PASSWORD,
     [string]$TimestampServer = "http://timestamp.digicert.com",
     [string]$HashAlgorithm = "SHA256",
     [string]$Description = "BobrDobr VPN",
@@ -44,11 +44,13 @@ param(
     [switch]$Force
 )
 
+if ([string]::IsNullOrWhiteSpace($Password)) { throw "Set BOBR_SIGN_PASSWORD before signing or generating certificates." }
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 if (-not $CertPath) {
-    $CertPath = Join-Path $PSScriptRoot "..\certs\BobrDobr-CodeSign.pfx"
+    $CertPath = $env:BOBR_SIGN_CERT_PATH
+    if (-not $CertPath) { throw "Set BOBR_SIGN_CERT_PATH to the replacement signing certificate." }
 }
 
 $resolvedCertPath = [System.IO.Path]::GetFullPath($CertPath)
@@ -78,8 +80,7 @@ if (-not $signtoolCmd) {
 }
 
 # Load certificate into memory for Set-AuthenticodeSignature
-$storageFlags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable -bor `
-                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::PersistKeySet
+$storageFlags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::DefaultKeySet
 $x509Cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
     $resolvedCertPath,
     $Password,
@@ -128,25 +129,6 @@ foreach ($pathPattern in $FilePath) {
         # Attempt signing with timestamp fallbacks
         foreach ($tsUrl in $timestampPool) {
             try {
-                if ($signtoolCmd) {
-                    Write-Host "    Signing via signtool.exe with timestamp: $tsUrl" -ForegroundColor Gray
-                    $signArgs = @(
-                        "sign",
-                        "/f", "`"$resolvedCertPath`"",
-                        "/p", "`"$Password`"",
-                        "/fd", $HashAlgorithm,
-                        "/tr", $tsUrl,
-                        "/td", $HashAlgorithm,
-                        "/d", "`"$Description`"",
-                        "/du", "`"$DescriptionUrl`"",
-                        "`"$target`""
-                    )
-                    $proc = Start-Process -FilePath $signtoolCmd -ArgumentList ($signArgs -join " ") -Wait -PassThru -NoNewWindow
-                    if ($proc.ExitCode -eq 0) {
-                        $signedSuccessfully = $true
-                        break
-                    }
-                } else {
                     Write-Host "    Signing via Set-AuthenticodeSignature with timestamp: $tsUrl" -ForegroundColor Gray
                     $sigResult = Set-AuthenticodeSignature `
                         -FilePath $target `
@@ -159,7 +141,6 @@ foreach ($pathPattern in $FilePath) {
                         $signedSuccessfully = $true
                         break
                     }
-                }
             } catch {
                 $lastError = $_.Exception.Message
                 Write-Host "    [!] Timestamp attempt failed ($tsUrl): $lastError. Trying next..." -ForegroundColor Yellow
@@ -210,7 +191,7 @@ foreach ($pathPattern in $FilePath) {
             Write-Host "         Signer:    $signerSubject" -ForegroundColor Gray
             Write-Host "         Timestamp: $tsSubject" -ForegroundColor Gray
             Write-Host "         Status:    $($verify.Status) ($($verify.StatusMessage))" -ForegroundColor Yellow
-            Write-Host "         [NOTE] Run 'Install-Certificate.ps1' to trust this publisher in Windows Defender / SmartScreen." -ForegroundColor Yellow
+            throw "Signature verification failed for '$target': $($verify.Status)"
         }
 
         $results += [PSCustomObject]@{

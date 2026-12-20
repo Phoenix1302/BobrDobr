@@ -232,6 +232,11 @@ func TestRouteManager_ApplyBypassRoutes_WithInterfaceIndex(t *testing.T) {
 	if len(active) != 1 || active[0].InterfaceIndex != 25 {
 		t.Fatalf("Expected active route with interface index 25, got: %+v", active)
 	}
+	rm.SetCachedInterfaceIndex(27)
+	rm.ClearBypassRoutes()
+	if len(executedCmds) != 2 || strings.Join(executedCmds[1], " ") != "delete 8.8.8.8 mask 255.255.255.255 192.168.1.1 if 25" {
+		t.Fatal("route deletion lost original gateway or interface")
+	}
 }
 
 func TestRouteManager_DetectPhysicalGateway_WithInterfaceFinder(t *testing.T) {
@@ -269,4 +274,3 @@ Network Destination        Netmask          Gateway       Interface  Metric
 		t.Fatalf("Expected ifIndex 25, got %d", rm.CachedInterfaceIndex())
 	}
 }
-

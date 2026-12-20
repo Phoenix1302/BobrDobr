@@ -8,6 +8,8 @@ type State string
 const (
 	StateDisconnected  State = "Disconnected"
 	StateConnecting    State = "Connecting"
+	StateChecking      State = "Checking"
+	StateRecovering    State = "Recovering"
 	StateConnected     State = "Connected"
 	StateDisconnecting State = "Disconnecting"
 	StateError         State = "Error"

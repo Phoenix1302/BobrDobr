@@ -46,8 +46,6 @@ func setupTun(cSess *session.ConnSession) error {
 	}
 	base.Info("Configured as", cSess.VPNAddress, "netmask", cSess.VPNMask, "MTU", cSess.MTU)
 
-	go tunToPayloadOut(dev, cSess) // read from apps
-	go payloadInToTun(dev, cSess)  // write to apps
 	return nil
 }
 
@@ -58,6 +56,7 @@ func tunToPayloadOut(dev tun.Device, cSess *session.ConnSession) {
 	// tun 设备读错误
 	defer func() {
 		base.Info("tun to payloadOut exit")
+		cSess.Close()
 		_ = dev.Close()
 	}()
 	var (
@@ -71,12 +70,22 @@ func tunToPayloadOut(dev tun.Device, cSess *session.ConnSession) {
 		pl := getPayloadBuffer()
 		n, err = dev.Read(pl.Data, offset) // 如果 tun 没有 up，会在这等待
 		if err != nil {
-			base.Error("tun to payloadOut error:", err)
+			putPayloadBuffer(pl)
+			select {
+			case <-cSess.CloseChan:
+			default:
+				base.Error("tun to payloadOut error:", err)
+			}
 			return
 		}
 
 		// 更新数据长度
-		pl.Data = (pl.Data)[offset : offset+n]
+		if n <= 0 || n+offset+8 > cap(pl.Data) {
+			putPayloadBuffer(pl)
+			base.Error("invalid outgoing TUN packet size:", n)
+			return
+		}
+		pl.Data = pl.Data[offset : offset+n]
 
 		// base.Debug("tunToPayloadOut")
 		// if base.Cfg.LogLevel == "Debug" {
@@ -91,11 +100,13 @@ func tunToPayloadOut(dev tun.Device, cSess *session.ConnSession) {
 			select {
 			case cSess.PayloadOutDTLS <- pl:
 			case <-dSess.CloseChan:
+				putPayloadBuffer(pl)
 			}
 		} else {
 			select {
 			case cSess.PayloadOutTLS <- pl:
 			case <-cSess.CloseChan:
+				putPayloadBuffer(pl)
 				return
 			}
 		}
@@ -108,9 +119,6 @@ func payloadInToTun(dev tun.Device, cSess *session.ConnSession) {
 	// tun 设备写错误或者cSess.CloseChan
 	defer func() {
 		base.Info("payloadIn to tun exit")
-		if !cSess.Sess.ActiveClose {
-			vpnc.ResetRoutes(cSess) // 如果 tun 没有创建成功，也不会调用 SetRoutes
-		}
 		// 可能由写错误触发，和 tunToPayloadOut 一起，只要有一处确保退出 cSess 即可，否则 tls 不会退出
 		// 如果由外部触发，cSess.Close() 因为使用 sync.Once，所以没影响
 		cSess.Close()
@@ -133,7 +141,7 @@ func payloadInToTun(dev tun.Device, cSess *session.ConnSession) {
 		if cSess.DynamicSplitTunneling {
 			_, srcPort, _, _ := utils.ResolvePacket(pl.Data)
 			if srcPort == 53 {
-				go dynamicSplitRoutes(pl.Data, cSess)
+				go dynamicSplitRoutes(append([]byte(nil), pl.Data...), cSess)
 			}
 		}
 		// base.Debug("payloadInToTun")
@@ -144,21 +152,21 @@ func payloadInToTun(dev tun.Device, cSess *session.ConnSession) {
 		//     }
 		// }
 
+		var written int
 		if offset > 0 {
 			expand := make([]byte, offset+len(pl.Data))
 			copy(expand[offset:], pl.Data)
-			_, err = dev.Write(expand, offset)
+			written, err = dev.Write(expand, offset)
 		} else {
-			_, err = dev.Write(pl.Data, offset)
+			written, err = dev.Write(pl.Data, offset)
 		}
 
+		cSess.RecordTunWrite(written, len(pl.Data))
+		putPayloadBuffer(pl)
 		if err != nil {
 			base.Error("payloadIn to tun error:", err)
 			return
 		}
-
-		// 释放由 serverToPayloadIn 申请的内存
-		putPayloadBuffer(pl)
 	}
 }
 
@@ -167,6 +175,9 @@ func dynamicSplitRoutes(data []byte, cSess *session.ConnSession) {
 	dnsLayer := packet.Layer(layers.LayerTypeDNS)
 	if dnsLayer != nil {
 		dns, _ := dnsLayer.(*layers.DNS)
+		if len(dns.Questions) == 0 {
+			return
+		}
 
 		query := string(dns.Questions[0].Name)
 		// base.Debug("Query:", query)

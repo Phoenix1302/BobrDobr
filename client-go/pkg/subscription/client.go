@@ -15,14 +15,14 @@ import (
 )
 
 var (
-	ErrEmptyURL         = errors.New("subscription URL cannot be empty")
-	ErrInvalidURL       = errors.New("invalid subscription URL")
-	ErrUnauthorized     = errors.New("subscription token is invalid or revoked")
-	ErrForbidden        = errors.New("subscription access forbidden: blocked or expired")
-	ErrNotFound         = errors.New("subscription profile or server not found (404)")
-	ErrRateLimited      = errors.New("rate limit exceeded, please wait before retrying")
-	ErrServerInternal   = errors.New("subscription server error")
-	ErrNoProfilesFound  = errors.New("subscription contains no valid connection profiles")
+	ErrEmptyURL        = errors.New("subscription URL cannot be empty")
+	ErrInvalidURL      = errors.New("invalid subscription URL")
+	ErrUnauthorized    = errors.New("subscription token is invalid or revoked")
+	ErrForbidden       = errors.New("subscription access forbidden: blocked or expired")
+	ErrNotFound        = errors.New("subscription profile or server not found (404)")
+	ErrRateLimited     = errors.New("rate limit exceeded, please wait before retrying")
+	ErrServerInternal  = errors.New("subscription server error")
+	ErrNoProfilesFound = errors.New("subscription contains no valid connection profiles")
 )
 
 // ClientOption configures the Subscription Client.
@@ -122,7 +122,7 @@ func NormalizeURL(rawURL string) (string, error) {
 
 	parsed, err := url.ParseRequestURI(trimmed)
 	if err != nil || parsed.Host == "" {
-		return "", fmt.Errorf("%w: '%s'", ErrInvalidURL, rawURL)
+		return "", ErrInvalidURL
 	}
 
 	return parsed.String(), nil
@@ -164,7 +164,10 @@ func (c *Client) FetchSubscription(ctx context.Context, subURL string) (*Subscri
 
 		resp, err = c.httpClient.Do(req)
 		if err != nil {
-			return nil, fmt.Errorf("network error connecting to subscription server: %w", err)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, errors.New("network error connecting to subscription server")
 		}
 
 		if resp.StatusCode == http.StatusTooManyRequests {

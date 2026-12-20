@@ -1,6 +1,6 @@
-# БобрДобр VPN (BobrDobr VPN) v1.3.3
+# БобрДобр VPN (BobrDobr VPN) v1.4.0
 
-[![Release](https://img.shields.io/badge/release-v1.3.3-amber.svg)](https://github.com/Phoenix1302/BobrDobr/releases/tag/v1.3.3)
+[![Release](https://img.shields.io/badge/release-v1.4.0-amber.svg)](https://github.com/Phoenix1302/BobrDobr/releases/tag/v1.4.0)
 [![Go Version](https://img.shields.io/badge/Go-1.24-00ADD8.svg?logo=go)](https://golang.org)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011%20(x64)-0078D6.svg?logo=windows)](https://microsoft.com)
 [![Installer](https://img.shields.io/badge/Installer-Inno%20Setup%206-blue.svg)](https://jrsoftware.org/isinfo.php)
@@ -15,7 +15,7 @@
 
 ---
 
-## ⚡ Ключевые возможности и архитектура v1.3.3
+## ⚡ Ключевые возможности и архитектура v1.4.0
 
 ### 1. Pure Go 1.24 Native Core & Windows Service Management
 - **100% Go**: ядро клиента скомпилировано в единый статический бинарник без сторонних интерпретаторов и рантайм-скриптов.
@@ -28,6 +28,7 @@
 - **Бесшовное быстрое переключение серверов (Fast-Switching)**: независимое отслеживание реально подключенного туннеля (`connectedProfileId`). Свободное и плавное переключение между серверами по кнопке «Подключить» без визуальных рассинхронизаций.
 - **Индикация режима маршрутизации (`FULL` / `SPLIT`)**: наглядные бейджи режима работы каждого подключения (весь трафик или раздельное туннелирование) с автоматической синхронизацией по полю `routing_mode` и обратной совместимостью со старыми серверами.
 - **Раздельное туннелирование и исключения маршрутизации**: надёжное сохранение пользовательских правил обхода туннеля (`Bypass Domains` и `Split Tunneling`), устойчивое к перезапускам приложения и фоновым синхронизациям подписки.
+- **Режим обхода ограничений (`Авто` / `Вкл` / `Выкл`)**: автоматическая фоновая проверка доступности подключения и быстрый переход на резервный канал для профилей подписки.
 - **Встроенные модальные окна и подтверждения**: диалоги с эффектом `backdrop-filter: blur(8px)`, акцентным свечением и поддержкой клавиатуры (`Enter` / `Escape`).
 - **Раздел «Авторство и разработка»**: быстрый доступ к официальному репозиторию проекта и профилю автора на GitHub прямо из настроек.
 
@@ -71,12 +72,12 @@ VPN_Windows_Client/
 │   ├── scripts/                     # Скрипты сборки и подписи (Build-Installer.ps1)
 │   └── vendor/                      # Вендоринг зависимостей Go
 ├── dist/                            # Готовые собранные дистрибутивы
-│   ├── installer/                   # BobrDobr-Setup-v1.3.3.exe, BobrDobr-Setup.exe
+│   ├── installer/                   # BobrDobr-Setup-v1.4.0.exe, BobrDobr-Setup.exe
 │   └── windows/                     # BobrDobr.exe
 ├── openconnect-worker/              # Исходный код Pure-Go воркера OpenConnect
 ├── build-go.ps1                     # Локальный скрипт сборки Go-клиента
 ├── build-openconnect-worker.ps1     # Локальный скрипт сборки OpenConnect воркера
-├── RELEASE_NOTES_v1.3.3.md          # Примечания к релизу v1.3.3
+├── RELEASE_NOTES_v1.4.0.md          # Примечания к релизу v1.4.0
 └── README.md                        # Документация проекта
 ```
 
@@ -98,10 +99,10 @@ VPN_Windows_Client/
 .\build-openconnect-worker.ps1
 
 # 2. Сборка основного Go клиента и инсталлятора
-.\build-go.ps1 -Version "1.3.3"
+.\build-go.ps1 -Version "1.4.0"
 ```
 
-Собранные бинарники и подписанный установщик будут сохранены в каталоге `dist/installer/BobrDobr-Setup-v1.3.3.exe` и `dist/windows/BobrDobr.exe`.
+Собранные бинарники и установщик будут сохранены в каталоге `dist/installer/BobrDobr-Setup-v1.4.0.exe` и `dist/windows/BobrDobr.exe`.
 
 ---
 

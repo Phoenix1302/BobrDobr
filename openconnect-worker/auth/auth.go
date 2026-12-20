@@ -42,6 +42,7 @@ type Profile struct {
 	AppVersion  string // for report to server in xml
 
 	HostWithPort string
+	DialAddr     string // optional local shim address (e.g. 127.0.0.1:port); Host/HostWithPort remain original server for SNI/Host
 	Scheme       string
 	AuthPath     string
 
@@ -82,19 +83,36 @@ func init() {
 	// log.Printf("%+v %+v", info, os)
 }
 
+// DialTLS is shared by authentication and the fresh socket used if CSTP
+// cannot reuse the auth connection. A loopback dial may finish before
+// the shim has opened its WebSocket; allow for upgrade and recovery.
+func (p *Profile) DialTLS(parent context.Context, insecure bool) (*tls.UConn, error) {
+	addr, budget := p.HostWithPort, 10*time.Second
+	if p.DialAddr != "" {
+		addr, budget = p.DialAddr, 75*time.Second
+	}
+	ctx, cancel := context.WithTimeout(parent, budget)
+	defer cancel()
+	return utils.DialBrowserTLS(ctx, addr, p.Host, insecure)
+}
+
 // InitAuth 确定用户组和服务端认证地址 AuthPath
-func InitAuth() error {
+func InitAuth(ctx context.Context) error {
 	WebVpnCookie = ""
 	base.Info("Attempting to connect to server:", Prof.HostWithPort)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	var err error
-	Conn, err = utils.DialBrowserTLS(ctx, Prof.HostWithPort, Prof.Host, base.Cfg.InsecureSkipVerify)
+	if Prof.DialAddr != "" {
+		base.Info("Connecting via backup channel:", Prof.DialAddr, "(SNI:", Prof.Host, ")")
+	}
+	Conn, err = Prof.DialTLS(ctx, base.Cfg.InsecureSkipVerify)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
-	base.Info("Connected to HTTPS on", Prof.HostWithPort, "(uTLS Chrome Fingerprint, ALPN: http/1.1)")
+	if Prof.DialAddr != "" {
+		base.Info("Connected to HTTPS via backup channel (uTLS Chrome Fingerprint, ALPN: http/1.1)")
+	} else {
+		base.Info("Connected to HTTPS on", Prof.HostWithPort, "(uTLS Chrome Fingerprint, ALPN: http/1.1)")
+	}
 	BufR = bufio.NewReader(Conn)
 	// base.Info(Conn.ConnectionState().Version)
 
@@ -117,7 +135,7 @@ func InitAuth() error {
 
 	gps := len(dtd.Auth.Form.Groups)
 	if gps != 0 && !utils.InArray(dtd.Auth.Form.Groups, Prof.Group) {
-		return fmt.Errorf("available user groups are: %s", strings.Join(dtd.Auth.Form.Groups, " "))
+		return errors.New("authentication failed: invalid user group")
 	}
 
 	return nil
@@ -141,12 +159,6 @@ func PasswordAuth() error {
 	}
 	// 用户名、密码等错误
 	if dtd.Type == "auth-request" {
-		if dtd.Auth.Error.Value != "" {
-			return fmt.Errorf("authentication failed: "+dtd.Auth.Error.Value, dtd.Auth.Error.Param1)
-		}
-		if dtd.Auth.Message != "" {
-			return fmt.Errorf("authentication failed: %s", dtd.Auth.Message)
-		}
 		return errors.New("authentication failed: invalid credentials supplied")
 	}
 
@@ -156,7 +168,9 @@ func PasswordAuth() error {
 	if WebVpnCookie != "" {
 		session.Sess.SessionToken = WebVpnCookie
 	}
-	base.Debug("SessionToken:" + session.Sess.SessionToken)
+	if session.Sess.SessionToken == "" {
+		return errors.New("authentication failed: missing session token")
+	}
 	return nil
 }
 
@@ -170,26 +184,23 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 		t, _ := template.New("auth_reply").Parse(templateAuthReply)
 		_ = t.Execute(tplBuffer, Prof)
 	}
-	if base.Cfg.LogLevel == "Debug" {
-		post := tplBuffer.String()
-		if typ == tplAuthReply {
-			post = utils.RemoveBetween(post, "<auth>", "</auth>")
-		}
-		base.Debug(post)
-	}
 	url := fmt.Sprintf("%s%s%s", Prof.Scheme, Prof.HostWithPort, path)
 	if Prof.SecretKey != "" {
 		url += "?" + Prof.SecretKey
 	}
-	req, _ := http.NewRequest("POST", url, tplBuffer)
-	base.Info("POST", url)
+	req, err := http.NewRequest("POST", url, tplBuffer)
+	if err != nil {
+		return fmt.Errorf("invalid authentication URL")
+	}
+	base.Info("POST", Prof.Scheme+Prof.HostWithPort)
+	_ = Conn.SetDeadline(time.Now().Add(20 * time.Second))
 
 	utils.SetCommonHeader(req)
 	for k, v := range reqHeaders {
 		req.Header[k] = []string{v}
 	}
 
-	err := req.Write(Conn)
+	err = req.Write(Conn)
 	if err != nil {
 		Conn.Close()
 		return err
@@ -202,15 +213,17 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 		return err
 	}
 	defer resp.Body.Close()
-	base.Info("Got HTTP response:", resp.Status)
+	base.Info("Got HTTP response:", resp.StatusCode)
 
-	body, err := io.ReadAll(resp.Body)
+	const maxAuthResponse = 2 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAuthResponse+1))
+	if len(body) > maxAuthResponse {
+		Conn.Close()
+		return errors.New("authentication response too large")
+	}
 	if err != nil {
 		Conn.Close()
 		return err
-	}
-	if base.Cfg.LogLevel == "Debug" {
-		base.Debug(string(body))
 	}
 
 	if resp.StatusCode == http.StatusOK {
@@ -231,7 +244,7 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 		return err
 	}
 	Conn.Close()
-	return fmt.Errorf("auth error %s", resp.Status)
+	return fmt.Errorf("auth error %d", resp.StatusCode)
 }
 
 var templateInit = `<?xml version="1.0" encoding="UTF-8"?>

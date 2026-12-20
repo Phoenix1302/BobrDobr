@@ -25,7 +25,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "1.3.3",
+    [string]$Version = "1.4.0",
     [string]$OutputDir,
     [switch]$NoSign,
     [switch]$Clean
@@ -110,14 +110,8 @@ if (Test-Path $workerSrc) {
 }
 
 # 4. Check or Generate Code Signing Certificates
-$certPfx = Join-Path $repoRoot "client-go\certs\BobrDobr-CodeSign.pfx"
-if ((-not $NoSign) -and (-not (Test-Path $certPfx))) {
-    Write-Host "[*] Code signing certificate not found. Generating now..." -ForegroundColor Yellow
-    $genScript = Join-Path $PSScriptRoot "Generate-Certificate.ps1"
-    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $genScript
-    if (-not (Test-Path $certPfx)) {
-        throw "Failed to generate code signing certificate at '$certPfx'."
-    }
+if (-not $NoSign -and (-not $env:BOBR_SIGN_CERT_PATH -or -not $env:BOBR_SIGN_PASSWORD)) {
+    throw "Provide BOBR_SIGN_CERT_PATH and BOBR_SIGN_PASSWORD for the replacement signing identity, or specify -NoSign for a local build."
 }
 
 # 5. Pre-sign payload binaries before packaging
@@ -152,6 +146,7 @@ if (-not $NoSign) {
             Write-Host "      - $b" -ForegroundColor Gray
         }
         & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -FilePath ($binariesToSign -join ",")
+        if ($LASTEXITCODE -ne 0) { throw "Payload signing failed." }
     }
 }
 
@@ -182,6 +177,7 @@ if (-not $NoSign) {
     Write-Host "[*] Signing installer binary with Authenticode + RFC 3161 Timestamp..." -ForegroundColor Green
     $signScript = Join-Path $PSScriptRoot "Sign-Binary.ps1"
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $signScript -FilePath $versionedSetupExe -Force
+    if ($LASTEXITCODE -ne 0 -or (Get-AuthenticodeSignature -FilePath $versionedSetupExe).Status -ne 'Valid') { throw "Installer signature validation failed." }
 }
 
 # Create copy BobrDobr-Setup.exe in dist/installer

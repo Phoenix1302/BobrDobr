@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"regexp"
 	"runtime"
@@ -25,8 +26,10 @@ func InArray(arr []string, str string) bool {
 }
 
 func InArrayGeneric(arr []string, str string) bool {
+	str = strings.ToLower(strings.TrimSuffix(str, "."))
 	for _, d := range arr {
-		if d != "" && strings.HasSuffix(str, d) {
+		d = strings.Trim(strings.ToLower(strings.TrimSpace(d)), ".")
+		if d != "" && (str == d || strings.HasSuffix(str, "."+d)) {
 			return true
 		}
 	}
@@ -43,19 +46,27 @@ func SetCommonHeader(req *http.Request) {
 	req.Header.Set("Content-Type", "application/xml")
 }
 
-func IpMask2CIDR(ip, mask string) string {
-	length, _ := net.IPMask(net.ParseIP(mask).To4()).Size()
-	return fmt.Sprintf("%s/%v", ip, length)
-}
-
-// IpMaskToCIDR 输入 192.168.1.10/255.255.255.255 返回 192.168.1.10/32
-func IpMaskToCIDR(ipMask string) string {
-	ips := strings.Split(ipMask, "/")
-	length, _ := net.IPMask(net.ParseIP(ips[1]).To4()).Size()
-	return fmt.Sprintf("%s/%v", ips[0], length)
+func IPv4Prefix(value string) (netip.Prefix, error) {
+	if p, err := netip.ParsePrefix(value); err == nil && p.Addr().Is4() {
+		return p, nil
+	}
+	ip, mask, _ := strings.Cut(value, "/")
+	addr, err := netip.ParseAddr(ip)
+	ones, bits := net.IPMask(net.ParseIP(mask).To4()).Size()
+	if err != nil || !addr.Is4() || bits != 32 {
+		return netip.Prefix{}, fmt.Errorf("invalid IPv4 network prefix")
+	}
+	return netip.PrefixFrom(addr, ones), nil
 }
 
 func ResolvePacket(packet []byte) (string, uint16, string, uint16) {
+	if len(packet) < 20 || packet[0]>>4 != 4 || packet[9] != 6 && packet[9] != 17 || packet[6]&0x1f != 0 || packet[7] != 0 {
+		return "", 0, "", 0
+	}
+	header := int(packet[0]&15) * 4
+	if header < 20 || len(packet) < header+4 {
+		return "", 0, "", 0
+	}
 	src := waterutil.IPv4Source(packet)
 	srcPort := waterutil.IPv4SourcePort(packet)
 	dst := waterutil.IPv4Destination(packet)

@@ -18,8 +18,8 @@ import (
 )
 
 var (
-	reSubSuffix = regexp.MustCompile(`(?i)(?:\s*-\s*sub)+$`)
-	reUserInfoExpire = regexp.MustCompile(`expire=(\d+)`)
+	reSubSuffix       = regexp.MustCompile(`(?i)(?:\s*-\s*sub)+$`)
+	reUserInfoExpire  = regexp.MustCompile(`expire=(\d+)`)
 	ErrEmptyPayload   = errors.New("subscription payload is empty")
 	ErrInvalidPayload = errors.New("unable to parse subscription payload")
 )
@@ -397,6 +397,29 @@ func parseFromRawResponse(resp *rawSubscriptionResponse, raw []byte, subURL, use
 		info.IsActive = false
 	}
 
+	// Extract optional top-level backup channel parameters
+	topWSURL := strings.TrimSpace(resp.WSURL)
+	topWSSecret := strings.TrimSpace(resp.WSAuthSecret)
+	topWSMode := strings.TrimSpace(resp.WSMode)
+	topWSPing := resp.WSPingSec
+	if resp.Bypass != nil {
+		if topWSURL == "" {
+			topWSURL = strings.TrimSpace(resp.Bypass.WSURL)
+		}
+		if topWSSecret == "" {
+			topWSSecret = strings.TrimSpace(resp.Bypass.WSAuthSecret)
+		}
+		if topWSSecret == "" {
+			topWSSecret = strings.TrimSpace(resp.Bypass.AuthSecret)
+		}
+		if topWSMode == "" {
+			topWSMode = strings.TrimSpace(resp.Bypass.WSMode)
+		}
+		if topWSPing <= 0 {
+			topWSPing = resp.Bypass.WSPingIntervalSec
+		}
+	}
+
 	// Convert connections to Profiles
 	profiles := make([]config.Profile, 0, len(allConns))
 	for i, conn := range allConns {
@@ -406,6 +429,15 @@ func parseFromRawResponse(resp *rawSubscriptionResponse, raw []byte, subURL, use
 		}
 	}
 	info.Profiles = profiles
+	legacy, _ := config.CollectLegacyBypass(profiles)
+	if resp.Bypass != nil && resp.Bypass.Enabled != nil && !*resp.Bypass.Enabled {
+		return info, nil
+	}
+	if resp.Bypass != nil || topWSURL != "" || topWSSecret != "" {
+		info.Bypass = config.SubscriptionBypass{WSURL: topWSURL, WSAuthSecret: topWSSecret, WSMode: topWSMode, WSPingIntervalSec: topWSPing}
+	} else {
+		info.Bypass = legacy
+	}
 
 	return info, nil
 }
@@ -655,15 +687,64 @@ func convertConnectionToProfile(conn *rawConnection, index int) *config.Profile 
 			}
 		}
 
+		// Optional backup channel (ws_bypass) parameters
+		wsBypass := conn.WSBypass
+		wsURL := strings.TrimSpace(conn.WSURL)
+		wsSecret := strings.TrimSpace(conn.WSAuthSecret)
+		wsMode := strings.TrimSpace(conn.WSMode)
+		wsPing := conn.WSPingIntervalSec
+		if conn.Bypass != nil {
+			if (conn.Bypass.Enabled != nil && *conn.Bypass.Enabled) || conn.Bypass.WSBypass {
+				wsBypass = true
+			}
+			if wsURL == "" {
+				wsURL = strings.TrimSpace(conn.Bypass.WSURL)
+			}
+			if wsSecret == "" {
+				wsSecret = strings.TrimSpace(conn.Bypass.WSAuthSecret)
+			}
+			if wsSecret == "" {
+				wsSecret = strings.TrimSpace(conn.Bypass.AuthSecret)
+			}
+			if wsMode == "" {
+				wsMode = strings.TrimSpace(conn.Bypass.WSMode)
+			}
+			if wsPing <= 0 {
+				wsPing = conn.Bypass.WSPingIntervalSec
+			}
+		}
+		if conn.Camouflage != nil {
+			if conn.Camouflage.WSBypass {
+				wsBypass = true
+			}
+			if wsURL == "" {
+				wsURL = strings.TrimSpace(conn.Camouflage.WSURL)
+			}
+			if wsSecret == "" {
+				wsSecret = strings.TrimSpace(conn.Camouflage.WSAuthSecret)
+			}
+			if wsMode == "" {
+				wsMode = strings.TrimSpace(conn.Camouflage.WSMode)
+			}
+			if wsPing <= 0 {
+				wsPing = conn.Camouflage.WSPingIntervalSec
+			}
+		}
+
 		ocCfg := &config.OpenConnectConfig{
-			Server:      serverHost,
-			Port:        port,
-			Username:    conn.Username,
-			Password:    conn.Password,
-			Protocol:    proto,
-			Camouflage:  camoSecret,
-			AuthGroup:   conn.Group,
-			DisableIPv6: false,
+			Server:            serverHost,
+			Port:              port,
+			Username:          conn.Username,
+			Password:          conn.Password,
+			Protocol:          proto,
+			Camouflage:        camoSecret,
+			AuthGroup:         conn.Group,
+			DisableIPv6:       false,
+			WSBypass:          wsBypass,
+			WSURL:             wsURL,
+			WSAuthSecret:      wsSecret,
+			WSMode:            wsMode,
+			WSPingIntervalSec: wsPing,
 		}
 
 		return &config.Profile{

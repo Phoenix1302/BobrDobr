@@ -857,3 +857,59 @@ func TestRoutingModeResolutionAndFallback(t *testing.T) {
 		t.Fatalf("expected OpenConnect AuthGroup 'fullde', got %+v", info.Profiles[1].OpenConnect)
 	}
 }
+
+func TestSubscriptionBypassParsing(t *testing.T) {
+	payload := `{
+		"status": "active",
+		"user": {"username": "Egor", "expires_at": "2027-02-02T23:59:59"},
+		"server": {"host": "vpn.example.com"},
+		"bypass": {
+			"enabled": true,
+			"ws_url": "wss://gw.example.com",
+			"ws_auth_secret": "fake_test_secret_top",
+			"ws_mode": "yc-apigw",
+			"ws_ping_interval_sec": 35
+		},
+		"connections": [
+			{
+				"id": 1,
+				"proto": "ocserv",
+				"name": "OC_TopBypass",
+				"host": "vpn.example.com",
+				"port": 443,
+				"username": "u1",
+				"password": "p1"
+			},
+			{
+				"id": 2,
+				"proto": "ocserv",
+				"name": "OC_OverrideBypass",
+				"host": "vpn.example.com",
+				"port": 443,
+				"username": "u2",
+				"password": "p2",
+				"ws_bypass": true,
+				"ws_url": "wss://gw2.example.com",
+				"ws_auth_secret": "fake_test_secret_conn",
+				"ws_mode": "yc-apigw",
+				"ws_ping_interval_sec": 25
+			}
+		]
+	}`
+
+	info, err := DecodeSubscriptionPayload([]byte(payload), "https://vpn.example.com/sub/tok", "")
+	if err != nil {
+		t.Fatalf("DecodeSubscriptionPayload failed: %v", err)
+	}
+	if len(info.Profiles) != 2 {
+		t.Fatalf("expected 2 profiles, got %d", len(info.Profiles))
+	}
+	if info.Bypass.WSURL != "wss://gw.example.com" || info.Bypass.WSAuthSecret != "fake_test_secret_top" || info.Bypass.WSPingIntervalSec != 35 {
+		t.Fatal("subscription gateway was not used")
+	}
+	for _, p := range info.Profiles {
+		if oc := p.OpenConnect; oc == nil || oc.WSBypass || oc.WSURL != "" || oc.WSAuthSecret != "" || oc.WSPingIntervalSec != 0 {
+			t.Fatal("WS settings copied to profile")
+		}
+	}
+}

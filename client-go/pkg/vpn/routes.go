@@ -299,11 +299,13 @@ func (rm *RouteManager) ClearBypassRoutes() int {
 
 	deletedCount := 0
 	for _, entry := range rm.activeRoutes {
-		err := rm.routeExecutor("delete", entry.Destination, "mask", entry.Mask)
-		if err != nil {
-			_ = rm.routeExecutor("delete", entry.Destination)
+		args := []string{"delete", entry.Destination, "mask", entry.Mask, entry.Gateway}
+		if entry.InterfaceIndex > 0 {
+			args = append(args, "if", fmt.Sprint(entry.InterfaceIndex))
 		}
-		deletedCount++
+		if err := rm.routeExecutor(args...); err == nil {
+			deletedCount++
+		}
 	}
 
 	log.Printf("[RouteManager] Cleanly removed %d bypass routes", deletedCount)

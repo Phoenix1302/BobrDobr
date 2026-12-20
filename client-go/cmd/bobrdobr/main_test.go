@@ -60,8 +60,8 @@ func TestFindBinaryPath_Fallback(t *testing.T) {
 	// A non-existent binary should return the input name as fallback
 	nonExistent := "non_existent_engine_test_xyz123.exe"
 	res := findBinaryPath(nonExistent)
-	if res != nonExistent {
-		t.Errorf("expected fallback to '%s', got '%s'", nonExistent, res)
+	if !filepath.IsAbs(res) || filepath.Base(res) != nonExistent {
+		t.Errorf("expected absolute installation path, got '%s'", res)
 	}
 }
 

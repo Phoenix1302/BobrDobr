@@ -36,7 +36,7 @@ type NativeTun struct {
 	session   wintun.Session
 	readWait  windows.Handle
 	events    chan Event
-	running   sync.WaitGroup
+	ioMu      sync.RWMutex
 	closeOnce sync.Once
 	close     atomic.Bool
 	forcedMTU int
@@ -45,10 +45,10 @@ type NativeTun struct {
 var (
 	WintunTunnelType          = "TLSLink Secure"
 	WintunStaticRequestedGUID = &windows.GUID{
-		0x0000000,
-		0xFFFF,
-		0xFFFF,
-		[8]byte{0xFF, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e},
+		Data1: 0,
+		Data2: 0xFFFF,
+		Data3: 0xFFFF,
+		Data4: [8]byte{0xFF, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e},
 	}
 )
 
@@ -115,7 +115,8 @@ func (tun *NativeTun) Close() error {
 	tun.closeOnce.Do(func() {
 		tun.close.Store(true)
 		windows.SetEvent(tun.readWait)
-		tun.running.Wait()
+		tun.ioMu.Lock()
+		defer tun.ioMu.Unlock()
 		tun.session.End()
 		if tun.wt != nil {
 			tun.wt.Close()
@@ -141,8 +142,8 @@ func (tun *NativeTun) ForceMTU(mtu int) {
 // Note: Read() and Write() assume the caller comes only from a single thread; there's no locking.
 
 func (tun *NativeTun) Read(buff []byte, offset int) (int, error) {
-	tun.running.Add(1)
-	defer tun.running.Done()
+	tun.ioMu.RLock()
+	defer tun.ioMu.RUnlock()
 retry:
 	if tun.close.Load() {
 		return 0, os.ErrClosed
@@ -157,6 +158,10 @@ retry:
 		switch err {
 		case nil:
 			packetSize := len(packet)
+			if packetSize > len(buff)-offset {
+				tun.session.ReleaseReceivePacket(packet)
+				return 0, fmt.Errorf("Wintun packet exceeds receive buffer: %d", packetSize)
+			}
 			copy(buff[offset:], packet)
 			tun.session.ReleaseReceivePacket(packet)
 			tun.rate.update(uint64(packetSize))
@@ -182,8 +187,8 @@ func (tun *NativeTun) Flush() error {
 }
 
 func (tun *NativeTun) Write(buff []byte, offset int) (int, error) {
-	tun.running.Add(1)
-	defer tun.running.Done()
+	tun.ioMu.RLock()
+	defer tun.ioMu.RUnlock()
 	if tun.close.Load() {
 		return 0, os.ErrClosed
 	}
@@ -208,8 +213,8 @@ func (tun *NativeTun) Write(buff []byte, offset int) (int, error) {
 
 // LUID returns Windows interface instance ID.
 func (tun *NativeTun) LUID() uint64 {
-	tun.running.Add(1)
-	defer tun.running.Done()
+	tun.ioMu.RLock()
+	defer tun.ioMu.RUnlock()
 	if tun.close.Load() {
 		return 0
 	}

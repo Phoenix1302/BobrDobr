@@ -2,7 +2,10 @@ package vpn
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -12,120 +15,111 @@ import (
 	"openconnect-worker/session"
 )
 
-// 复用已有的 tls.Conn 和对应的 bufR
-func tlsChannel(conn net.Conn, bufR *bufio.Reader, cSess *session.ConnSession, resp *http.Response) {
+// A TLS read can contain a partial CSTP frame or several frames.
+func readCSTP(r io.Reader, pl *proto.Payload) error {
+	var h [8]byte
+	if _, err := io.ReadFull(r, h[:]); err != nil {
+		return err
+	}
+	if !bytes.Equal(h[:4], proto.Header[:4]) || h[7] != 0 {
+		return fmt.Errorf("invalid CSTP header")
+	}
+	n := int(binary.BigEndian.Uint16(h[4:6]))
+	pl.Type = h[6]
+	switch pl.Type {
+	case 0, 3, 4, 5, 7, 9:
+	default:
+		return fmt.Errorf("unsupported CSTP type %#x", pl.Type)
+	}
+	if n > cap(pl.Data) || (n == 0 && pl.Type == 0) {
+		return fmt.Errorf("invalid CSTP length %d", n)
+	}
+	pl.Data = pl.Data[:n]
+	_, err := io.ReadFull(r, pl.Data)
+	return err
+}
+
+func tlsChannel(conn net.Conn, bufR *bufio.Reader, c *session.ConnSession, resp *http.Response) {
 	defer func() {
-		base.Info("tls channel exit")
-		resp.Body.Close()
+		c.Close()
 		_ = conn.Close()
-		cSess.Close()
+		_ = resp.Body.Close()
 	}()
-	var (
-		err           error
-		bytesReceived int
-		dataLen       uint16
-		dead          = time.Duration(cSess.TLSDpdTime+5) * time.Second
-	)
-
-	go payloadOutTLSToServer(conn, cSess)
-
-	// Step 21 serverToPayloadIn
-	// 读取服务器返回的数据，调整格式，放入 cSess.PayloadIn
+	go payloadOutTLSToServer(conn, c)
 	for {
-		// 重置超时限制
-		if cSess.ResetTLSReadDead.Load() {
-			_ = conn.SetReadDeadline(time.Now().Add(dead))
-			cSess.ResetTLSReadDead.Store(false)
-		}
-
-		pl := getPayloadBuffer()                // 从池子申请一块内存，存放去除头部的数据包到 PayloadIn，在 payloadInToTun 中释放
-		bytesReceived, err = bufR.Read(pl.Data) // 服务器没有数据返回时，会阻塞
-		if err != nil {
-			base.Error("tls server to payloadIn error:", err)
+		pl := getPayloadBuffer()
+		if err := readCSTP(bufR, pl); err != nil {
+			putPayloadBuffer(pl)
+			select {
+			case <-c.CloseChan:
+			default:
+				base.Error("CSTP read:", err)
+			}
 			return
 		}
-
-		// base.Debug("tls server to payloadIn", "Type", pl.Data[6])
-		// https://datatracker.ietf.org/doc/html/draft-mavrogiannopoulos-openconnect-03#section-2.2
-		switch pl.Data[6] {
-		case 0x00: // DATA
-			// base.Debug("tls receive DATA")
-			// 获取数据长度
-			dataLen = binary.BigEndian.Uint16(pl.Data[4:6])
-			// 去除数据头
-			copy(pl.Data, pl.Data[8:8+dataLen])
-			// 更新切片长度
-			pl.Data = pl.Data[:dataLen]
-
-			select {
-			case cSess.PayloadIn <- pl:
-			case <-cSess.CloseChan:
-				return
-			}
-		case 0x04:
-			base.Debug("tls receive DPD-RESP")
-		case 0x03: // DPD-REQ
-			pl.Type = 0x04
-			select {
-			case cSess.PayloadOutTLS <- pl:
-			case <-cSess.CloseChan:
-				return
-			}
-		case 0x05: // DISCONNECT from server
-			base.Info("Session terminated by server (received CSTP BYE)")
+		c.RecordReceived(pl.Type, len(pl.Data)+8)
+		var out chan *proto.Payload
+		switch pl.Type {
+		case 0:
+			out = c.PayloadIn
+		case 3:
+			pl.Type = 4 // echo the complete DPD request body
+			out = c.PayloadOutTLS
+		case 5, 9:
+			putPayloadBuffer(pl)
+			c.ServerClosed.Store(true)
+			base.Info("Session terminated by server")
+			return
+		default:
+			putPayloadBuffer(pl)
+			continue
+		}
+		select {
+		case out <- pl:
+		case <-c.CloseChan:
+			putPayloadBuffer(pl)
 			return
 		}
-		cSess.Stat.BytesReceived += uint64(bytesReceived)
 	}
 }
 
-// payloadOutTLSToServer Step 4
-func payloadOutTLSToServer(conn net.Conn, cSess *session.ConnSession) {
-	defer func() {
-		base.Info("tls payloadOut to server exit")
-		cSess.SendBye(conn)
-		_ = conn.Close()
-		cSess.Close()
-	}()
-
-	var (
-		err       error
-		bytesSent int
-		pl        *proto.Payload
-	)
-
+func payloadOutTLSToServer(conn net.Conn, c *session.ConnSession) {
+	defer c.Close()
 	for {
+		var pl *proto.Payload
 		select {
-		case pl = <-cSess.PayloadOutTLS:
-		case <-cSess.CloseChan:
+		case pl = <-c.PayloadOutTLS:
+		case <-c.CloseChan:
 			return
 		}
-
-		// base.Debug("tls payloadOut to server", "Type", pl.Type)
-		if pl.Type == 0x00 {
-			// 获取数据长度
-			l := len(pl.Data)
-			// 先扩容 +8
-			pl.Data = pl.Data[:l+8]
-			// 数据后移
-			copy(pl.Data[8:], pl.Data)
-			// 添加头信息
-			copy(pl.Data[:8], proto.Header)
-			// 更新头长度
-			binary.BigEndian.PutUint16(pl.Data[4:6], uint16(l))
+		n := len(pl.Data)
+		frame := pl.Data
+		if cap(frame) < n+8 {
+			frame = make([]byte, n+8)
 		} else {
-			pl.Data = append(pl.Data[:0], proto.Header...)
-			// 设置头类型
-			pl.Data[6] = pl.Type
+			frame = frame[:n+8]
 		}
-		bytesSent, err = conn.Write(pl.Data)
+		copy(frame[8:], pl.Data)
+		copy(frame, proto.Header)
+		binary.BigEndian.PutUint16(frame[4:6], uint16(n))
+		frame[6] = pl.Type
+		started := c.BeginWrite()
+		writeTimeout := 20 * time.Second
+		if c.Reconnecting != nil {
+			writeTimeout = 75 * time.Second
+		} // bounded WS grace and watchdog own tunnel recovery
+		_ = conn.SetWriteDeadline(started.Add(writeTimeout))
+		written, err := conn.Write(frame)
+		if err == nil && written != len(frame) {
+			err = io.ErrShortWrite
+		}
+		if err == nil {
+			c.RecordSent(pl.Type, written, started)
+		}
+		putPayloadBuffer(pl)
 		if err != nil {
-			base.Error("tls payloadOut to server error:", err)
+			base.Error("CSTP write:", err)
 			return
 		}
-		cSess.Stat.BytesSent += uint64(bytesSent)
-
-		// 释放由 tunToPayloadOut 申请的内存
-		putPayloadBuffer(pl)
 	}
 }

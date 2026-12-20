@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Generates a dedicated Root CA and Code Signing Certificate for BobrDobr VPN.
 
@@ -18,7 +18,7 @@
     Subject DN for Root CA. Default: CN=BobrDobr Root CA, O=BobrDobr Hydro-engineering Team, C=RU.
 
 .PARAMETER Password
-    Password for exported PFX files. Default: BobrDobr2026!SecureKey.
+    Password from BOBR_SIGN_PASSWORD (no built-in default).
 
 .PARAMETER ValidYears
     Validity period in years for Code Signing cert. Default: 5.
@@ -37,12 +37,13 @@ param(
 
     [string]$Subject = "CN=BobrDobr Hydro-engineering Team, O=BobrDobr Hydro-engineering Team, C=RU",
     [string]$RootSubject = "CN=BobrDobr Root CA, O=BobrDobr Hydro-engineering Team, C=RU",
-    [string]$Password = "BobrDobr2026!SecureKey",
+    [string]$Password = $env:BOBR_SIGN_PASSWORD,
     [int]$ValidYears = 5,
     [int]$RootValidYears = 10,
     [switch]$Force
 )
 
+if ([string]::IsNullOrWhiteSpace($Password)) { throw "Set BOBR_SIGN_PASSWORD before signing or generating certificates." }
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 

@@ -1,0 +1,578 @@
+package wsshim
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type outbound struct {
+	Envelope
+	end    uint64
+	binary []byte
+}
+
+type event struct {
+	gen     uint64
+	op      byte
+	data    []byte
+	written *outbound
+	err     error
+}
+
+type localRead struct {
+	data []byte
+	err  error
+}
+
+type wsSession struct {
+	byteStream
+	shim         *Shim
+	tcpConn      net.Conn
+	sid          string
+	ctx          context.Context
+	cancel       context.CancelFunc
+	reconnecting atomic.Bool
+	raw          bool
+	gen          uint64
+	detach       func()
+	wg           sync.WaitGroup
+	events       chan event
+	out          chan outbound
+	local        chan localRead
+	credit       chan int
+
+	reading, writing, eof bool
+	ping, pong            bool
+	refused               error
+	refusedAt             uint64
+	rotateBackoff         time.Duration
+	lastAttach            time.Time
+
+	proofDue, recoverUntil, nextPing, nextRotate, nextReport time.Time
+	sawCumulative, sawLegacyReply                            bool
+	replayEnd                                                uint64
+}
+
+func newWsSession(shim *Shim, conn net.Conn, sid string) *wsSession {
+	ctx, cancel := context.WithCancel(shim.ctx)
+	return &wsSession{shim: shim, tcpConn: conn, sid: sid, ctx: ctx, cancel: cancel, raw: shim.cfg.Mode == ModeRawWS,
+		byteStream: byteStream{rxPending: make(map[uint64][]byte)}, events: make(chan event), local: make(chan localRead), credit: make(chan int, 1)}
+}
+
+var errRoute = errors.New("WS physical route changed")
+var errContinuity = errors.New("WS stream continuity unavailable")
+
+func terminal(err error) bool {
+	var hs *HandshakeError
+	var cert *tls.CertificateVerificationError
+	return errors.As(err, &cert) || errors.As(err, &hs) && (hs.StatusCode == 403 || hs.StatusCode == 401)
+}
+
+func retryDial(err error) bool {
+	var hs *HandshakeError
+	return !terminal(err) && !errors.Is(err, errRoute) && !(errors.As(err, &hs) && hs.Reason != "")
+}
+
+func (s *wsSession) markTerminal() {
+	s.shim.mu.Lock()
+	s.shim.terminal[s.tcpConn.RemoteAddr().String()] = true
+	s.shim.mu.Unlock()
+}
+
+func (s *wsSession) dial(ctx context.Context, resume bool) (*wsConn, error) {
+	ip, _ := s.shim.resolvedIP.Load().(string)
+	cfg := s.shim.cfg
+	addresses := append([]string{ip}, cfg.ExtraIPs...)
+	var lastErr error
+	for _, addr := range addresses {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cfg.CheckRoute != nil && cfg.CheckRoute(addr) != nil {
+			continue
+		}
+		c, err := s.dialAddress(ctx, resume, addr)
+		if err == nil {
+			return c, nil
+		}
+		var op *net.OpError
+		if !errors.As(err, &op) || op.Op != "dial" {
+			return nil, err
+		}
+		lastErr = err
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, errRoute
+}
+
+func (s *wsSession) dialAddress(ctx context.Context, resume bool, ip string) (*wsConn, error) {
+	cfg := s.shim.cfg
+	token, err := GenerateToken(cfg.AuthSecret, s.sid, time.Now())
+	if err != nil {
+		return nil, err
+	}
+	gap := DefaultMinWriteGap
+	if s.raw {
+		gap = 0
+	}
+	return dialWS(ctx, DialOptions{TargetURL: s.shim.baseURL, RawURL: BuildConnectURL(s.shim.baseURL, s.sid, token, resume, s.rxAck),
+		ResolvedIP: ip, ProtectFn: cfg.ProtectFn, TLSConfig: cfg.TLSConfig, InsecureSkipVerify: cfg.InsecureSkipVerify, MinWriteGap: gap})
+}
+
+func (s *wsSession) install(c *wsConn) {
+	if s.detach != nil {
+		s.detach()
+	}
+	s.gen++
+	s.lastAttach = time.Now()
+	s.rotateBackoff = 0
+	s.refused = nil
+	gen := s.gen
+	ctx, cancel := context.WithCancel(s.ctx)
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	s.detach = func() {
+		cancel()
+		if stop() {
+			_ = c.Close()
+		}
+	}
+	s.out = make(chan outbound, 1)
+	s.writing = false
+	s.ping, s.pong = false, false
+	s.nextPing = time.Now().Add(s.shim.cfg.PingInterval)
+	s.nextRotate = time.Now().Add(s.shim.cfg.RotateAfter)
+	s.wg.Add(2)
+	post := func(e event) bool {
+		e.gen = gen
+		select {
+		case s.events <- e:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	go func() {
+		defer s.wg.Done()
+		for ctx.Err() == nil {
+			op, b, err := c.ReadMessage(max(90*time.Second, 3*s.shim.cfg.PingInterval))
+			if !post(event{op: op, data: b, err: err}) || err != nil {
+				return
+			}
+		}
+	}()
+	go func(out <-chan outbound) {
+		defer s.wg.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg := <-out:
+				var err error
+				switch {
+				case s.raw && msg.Type == "data":
+					err = c.WriteBinary(msg.binary)
+				case s.raw && msg.Type == "ping":
+					err = c.WritePing(nil)
+				case s.raw: // no JSON controls on raw sockets
+				default:
+					var b []byte
+					b, err = json.Marshal(msg.Envelope)
+					if len(b) > MaxYcEnvelopeBytes {
+						err = errors.New("WS envelope exceeds size limit")
+					}
+					if err == nil {
+						err = c.WriteText(b)
+					}
+				}
+				if !post(event{written: &msg, err: err}) || err != nil {
+					return
+				}
+			}
+		}
+	}(s.out)
+}
+
+func (s *wsSession) run() {
+	stop := context.AfterFunc(s.ctx, func() { _ = s.tcpConn.Close() })
+	defer func() {
+		s.cancel()
+		if stop() {
+			_ = s.tcpConn.Close()
+		}
+		if s.detach != nil {
+			s.detach()
+		}
+		s.wg.Wait()
+		s.shim.lastStats.Store(s.formatStats())
+	}()
+	c, err := s.dial(s.ctx, false)
+	if err == nil {
+		s.install(c)
+		s.shim.log("INFO", fmt.Sprintf("WS shim session established (HTTP 101, %s, mode=%s)", c.tlsVersion, s.shim.cfg.Mode))
+		s.wg.Add(1)
+		go func() { defer s.wg.Done(); s.txLoop() }()
+		err = s.lifecycleLoop()
+	}
+	if s.ctx.Err() != nil {
+		return
+	}
+	if err != nil && !errors.Is(err, io.EOF) {
+		if terminal(err) {
+			s.markTerminal()
+		}
+		s.shim.lastErr.Store(err.Error())
+		s.shim.closeReason.Store(err.Error())
+		s.shim.log("WARN", err.Error())
+	}
+}
+
+// lifecycleLoop is the sole owner of generation changes, offsets and timers.
+// The socket writer can block without preventing inbound ACK processing.
+func (s *wsSession) lifecycleLoop() error {
+	s.nextReport = time.Now().Add(time.Minute)
+	timer := time.NewTimer(time.Minute)
+	defer timer.Stop()
+	for s.ctx.Err() == nil {
+		now := time.Now()
+		if err := s.onTime(now); err != nil {
+			return err
+		}
+		s.schedule(now)
+		due := s.nextReport
+		ackDue := s.ackDue
+		if s.writing {
+			ackDue = time.Time{}
+		}
+		for _, t := range []time.Time{s.nextRotate, s.nextPing, ackDue, s.gapDeadline(), s.proofDue, s.progressDue, s.recoverUntil} {
+			if !t.IsZero() && t.Before(due) {
+				due = t
+			}
+		}
+		timer.Reset(time.Until(due))
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case <-timer.C:
+		case r := <-s.local:
+			s.reading = false
+			if r.err != nil && !errors.Is(r.err, io.EOF) {
+				return r.err
+			}
+			s.eof = r.err != nil
+			if err := s.enqueue(r.data); err != nil {
+				return err
+			}
+		case e := <-s.events:
+			if err := s.apply(e); err != nil {
+				return err
+			}
+		}
+	}
+	return s.ctx.Err()
+}
+
+func (s *wsSession) gapDeadline() time.Time {
+	if s.gapSince.IsZero() {
+		return time.Time{}
+	}
+	d := s.shim.cfg.gapTimeout
+	if s.gapReplayed {
+		d = s.shim.cfg.progressTimeout
+	}
+	return s.gapSince.Add(d)
+}
+
+func expired(t, now time.Time) bool { return !t.IsZero() && !now.Before(t) }
+
+func (s *wsSession) onTime(now time.Time) error {
+	if expired(s.proofDue, now) {
+		return errContinuity
+	}
+	if expired(s.recoverUntil, now) {
+		if s.reconnecting.Load() {
+			return errContinuity
+		}
+		if s.rotateBackoff > 0 {
+			// End this soft retry cycle while the old socket still works.
+			s.rotateBackoff = 0
+			s.nextRotate = now.Add(s.shim.cfg.RotateAfter)
+		}
+		s.recoverUntil = time.Time{}
+	}
+	if expired(s.gapDeadline(), now) {
+		if s.gapReplayed {
+			return errors.New("WS RX gap persisted after replay")
+		}
+		return s.replace(false)
+	}
+	if expired(s.progressDue, now) {
+		if !s.probed {
+			s.ping, s.probed = true, true
+			s.progressDue = now.Add(s.shim.cfg.progressTimeout)
+		} else if !s.sawCumulative && s.sawLegacyReply && !s.writing && s.proofDue.IsZero() && !s.replayed {
+			// Live-only compatibility: release the written prefix only after
+			// disabling resume. Never treat those bytes as acknowledged.
+			s.legacy = true
+			s.pending = s.pending[s.cursor-s.peerAck:]
+			s.progressDue = time.Time{}
+			s.shim.log("WARN", "WS bridge lacks cumulative ACK; resume disabled for this TCP stream")
+		} else if s.replayed {
+			return errors.New("WS cumulative ACK did not progress after replay")
+		} else {
+			s.replayed = true
+			return s.replace(false)
+		}
+	}
+	if expired(s.nextRotate, now) {
+		return s.replace(true)
+	}
+	if expired(s.nextPing, now) {
+		s.ping = true
+		s.nextPing = now.Add(s.shim.cfg.PingInterval)
+	}
+	if expired(s.nextReport, now) {
+		stats := s.formatStats()
+		s.shim.lastStats.Store(stats)
+		s.shim.log("INFO", stats)
+		s.nextReport = now.Add(time.Minute)
+	}
+	return nil
+}
+
+func (s *wsSession) replace(soft bool) error {
+	if s.gapReplayed {
+		if !soft {
+			return errors.New("WS disconnected without RX replay progress")
+		}
+		s.nextRotate = time.Time{}
+		return nil
+	}
+	if s.refused != nil && (terminal(s.refused) || s.rxAck == s.refusedAt) {
+		if !soft {
+			return s.refused
+		}
+		s.nextRotate = time.Time{}
+		return nil
+	}
+	if s.legacy && !s.raw {
+		if soft {
+			s.nextRotate = time.Time{}
+			return nil
+		}
+		return errContinuity
+	}
+	s.reconnecting.Store(true)
+	if s.recoverUntil.IsZero() {
+		s.recoverUntil = time.Now().Add(s.shim.cfg.ReconnectGrace)
+	}
+	ctx, cancel := context.WithDeadline(s.ctx, s.recoverUntil)
+	defer cancel()
+	if !soft {
+		s.detach()
+	}
+	for backoff := 500 * time.Millisecond; ctx.Err() == nil; backoff = min(2*backoff, 4*time.Second) {
+		c, err := s.dial(ctx, true)
+		if err == nil {
+			s.install(c)
+			s.replayEnd = s.sentEnd
+			if !s.raw {
+				s.cursor = s.peerAck
+			}
+			if !s.raw && s.rxAck == 0 {
+				// A new upstream is legal at ack=0. Require evidence of bytes
+				// accepted on the old stream before sending ANY application data.
+				s.proofDue = time.Now().Add(s.shim.cfg.progressTimeout)
+				s.ping = true
+			}
+			if !s.gapSince.IsZero() && !s.gapReplayed {
+				s.gapReplayed = true
+				s.gapSince = time.Now()
+			}
+			s.progressDue = time.Time{}
+			s.shim.log("INFO", fmt.Sprintf("WS reattached gen=%d rx_ack=%d peer_ack=%d", s.gen, s.rxAck, s.peerAck))
+			return nil
+		}
+		if soft {
+			var hs *HandshakeError
+			// Only a known rejection leaves the existing connection intact.
+			if errors.As(err, &hs) || terminal(err) {
+				if !retryDial(err) {
+					s.refused, s.refusedAt = err, s.rxAck
+					s.nextRotate = time.Time{}
+				} else {
+					s.rotateBackoff = min(4*time.Second, max(500*time.Millisecond, 2*s.rotateBackoff))
+					s.nextRotate = time.Now().Add(s.rotateBackoff)
+				}
+				s.reconnecting.Store(s.peerAck < s.replayEnd && !s.raw || !s.proofDue.IsZero())
+				s.shim.log("WARN", "WS rotation refused; retaining current generation: "+err.Error())
+				return nil
+			}
+			soft = false
+			s.detach()
+		}
+		if !retryDial(err) {
+			return err
+		}
+		s.shim.log("WARN", "WS reconnect attempt failed: "+err.Error())
+		select {
+		case <-ctx.Done():
+		case <-time.After(backoff):
+		}
+	}
+	return errors.New("WS reconnect grace expired")
+}
+
+func (s *wsSession) schedule(now time.Time) {
+	if s.proofDue.IsZero() && (s.peerAck >= s.replayEnd || s.raw) && !s.gapReplayed {
+		s.reconnecting.Store(false)
+		// A succession of upgrades followed immediately by EOF must share
+		// the same budget. A stable idle socket needs no traffic to qualify.
+		if s.rotateBackoff == 0 && now.Sub(s.lastAttach) >= min(time.Second, s.shim.cfg.ReconnectGrace/2) {
+			s.recoverUntil = time.Time{}
+		}
+	}
+	if !s.reading && !s.eof && len(s.pending) < s.shim.cfg.txLimit {
+		limit := MaxRawChunkSize
+		if s.raw {
+			limit = 32768
+		}
+		s.reading = true
+		s.credit <- min(limit, s.shim.cfg.txLimit-len(s.pending))
+	}
+	if !s.raw && !s.legacy && s.progressDue.IsZero() && s.sentEnd > s.peerAck {
+		s.progressDue = now.Add(s.shim.cfg.progressTimeout)
+	}
+	if s.writing {
+		return
+	}
+	var msg outbound
+	switch {
+	case s.pong:
+		msg.Type = "pong"
+		s.pong = false
+	case s.ping:
+		msg.Type = "ping"
+		s.ping = false
+	case s.proofDue.IsZero() && s.cursor < s.txSeq:
+		msg = s.nextData()
+	case !s.raw && expired(s.ackDue, now) && s.rxAck > s.sentAck:
+		msg.Type = "ack"
+	case s.eof && s.cursor == s.txSeq:
+		msg.Type = "close"
+		msg.Code = 1000
+	default:
+		return
+	}
+	if msg.Type != "data" {
+		msg.Seq = s.txSeq
+	}
+	msg.SID = s.sid
+	msg.Ack = s.rxAck
+	s.writing = true
+	s.out <- msg
+}
+
+func (s *wsSession) apply(e event) error {
+	if e.gen != s.gen {
+		return nil
+	}
+	if e.err != nil {
+		return s.replace(false)
+	}
+	if msg := e.written; msg != nil {
+		s.writing = false
+		s.sentAck = max(s.sentAck, msg.Ack)
+		if s.sentAck >= s.rxAck {
+			s.ackDue = time.Time{}
+		}
+		if msg.Type == "close" {
+			return io.EOF
+		}
+		if msg.Type == "data" {
+			s.cursor = max(s.cursor, msg.end)
+			if s.raw || s.legacy {
+				s.pending = s.pending[msg.end-(s.txSeq-uint64(len(s.pending))):]
+			}
+		}
+		return nil
+	}
+	if s.raw && e.op == opBinary {
+		s.lastData = time.Now()
+		return s.writeAllTCP(e.data)
+	}
+	if e.op != opText {
+		return nil
+	}
+	var env struct {
+		Envelope
+		Ack *uint64 `json:"ack"`
+	}
+	if json.Unmarshal(e.data, &env) != nil {
+		s.badJSON++
+		return errors.New("WS invalid JSON envelope")
+	}
+	if env.SID != "" && env.SID != s.sid {
+		return errors.New("WS unexpected session identifier")
+	}
+	if env.Ack != nil && !s.raw {
+		if *env.Ack <= s.sentEnd && *env.Ack > 0 {
+			s.sawCumulative = true
+		}
+		s.acknowledge(*env.Ack)
+	} else if env.Type == "pong" && s.probed {
+		s.sawLegacyReply = true
+	}
+	if !s.proofDue.IsZero() && env.Ack != nil && *env.Ack > 0 && *env.Ack >= s.peerAck && *env.Ack <= s.sentEnd {
+		s.proofDue = time.Time{}
+	}
+	switch env.Type {
+	case "data":
+		if !s.proofDue.IsZero() {
+			return errContinuity
+		}
+		b, err := base64.StdEncoding.DecodeString(env.Data)
+		if err != nil {
+			s.badBase64++
+			return errors.New("WS invalid base64 payload")
+		}
+		s.lastData = time.Now()
+		return s.handleRxData(env.Seq, b)
+	case "ping":
+		s.pong = true
+	case "pong":
+		s.lastPong = time.Now()
+		if !s.proofDue.IsZero() {
+			return errContinuity
+		}
+	case "rotate":
+		if s.rotateBackoff > 0 && time.Now().Before(s.nextRotate) {
+			return nil
+		}
+		return s.replace(true)
+	case "close":
+		msg := fmt.Sprintf("WS bridge close code=%d", env.Code)
+		if env.Code == 1002 || env.Code == 1009 {
+			s.markTerminal()
+		}
+		if len(s.rxPending) > 0 {
+			return errors.New(msg + " with unresolved RX gap")
+		}
+		if env.Code == 1000 {
+			s.shim.closeReason.Store(msg)
+			return io.EOF
+		}
+		return errors.New(msg)
+	}
+	return nil
+}

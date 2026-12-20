@@ -97,25 +97,30 @@ func dtlsChannel(cSess *session.ConnSession) {
 	// 读取服务器返回的数据，调整格式，放入 cSess.PayloadIn，不再用子协程是为了能够退出 dtlsChannel 协程
 	for {
 		// 重置超时限制
-		if cSess.ResetDTLSReadDead.Load() {
+		if cSess.DTLSDpdTime > 0 {
 			_ = conn.SetReadDeadline(time.Now().Add(dead))
-			cSess.ResetDTLSReadDead.Store(false)
 		}
 
 		pl := getPayloadBuffer()                // 从池子申请一块内存，存放去除头部的数据包到 PayloadIn，在 payloadInToTun 中释放
 		bytesReceived, err = conn.Read(pl.Data) // 服务器没有数据返回时，会阻塞
 		if err != nil {
+			putPayloadBuffer(pl)
 			base.Error("dtls server to payloadIn error:", err)
 			return
 		}
 
-		// base.Debug("dtls server to payloadIn")
+		if bytesReceived == 0 {
+			putPayloadBuffer(pl)
+			continue
+		}
 		// https://datatracker.ietf.org/doc/html/draft-mavrogiannopoulos-openconnect-02#section-2.3
 		// UDP 数据包的头部只有 1 字节
 		switch pl.Data[0] {
 		case 0x07: // KEEPALIVE
+			putPayloadBuffer(pl)
 			// base.Debug("dtls receive KEEPALIVE")
 		case 0x05: // DISCONNECT
+			putPayloadBuffer(pl)
 			// base.Debug("dtls receive DISCONNECT")
 			return
 		case 0x03: // DPD-REQ
@@ -124,18 +129,23 @@ func dtlsChannel(cSess *session.ConnSession) {
 			select {
 			case cSess.PayloadOutDTLS <- pl:
 			case <-dSess.CloseChan:
+				putPayloadBuffer(pl)
+				return
 			}
 		case 0x04:
+			putPayloadBuffer(pl)
 			base.Debug("dtls receive DPD-RESP")
 		case 0x00: // DATA
 			pl.Data = append(pl.Data[:0], pl.Data[1:bytesReceived]...)
 			select {
 			case cSess.PayloadIn <- pl:
 			case <-dSess.CloseChan:
+				putPayloadBuffer(pl)
 				return
 			}
+		default:
+			putPayloadBuffer(pl)
 		}
-		cSess.Stat.BytesReceived += uint64(bytesReceived)
 	}
 }
 
@@ -148,9 +158,8 @@ func payloadOutDTLSToServer(conn *dtls.Conn, dSess *session.DtlsSession, cSess *
 	}()
 
 	var (
-		err       error
-		bytesSent int
-		pl        *proto.Payload
+		err error
+		pl  *proto.Payload
 	)
 
 	for {
@@ -175,12 +184,12 @@ func payloadOutDTLSToServer(conn *dtls.Conn, dSess *session.DtlsSession, cSess *
 			pl.Data = append(pl.Data[:0], pl.Type)
 		}
 
-		bytesSent, err = conn.Write(pl.Data)
+		_, err = conn.Write(pl.Data)
 		if err != nil {
+			putPayloadBuffer(pl)
 			base.Error("dtls payloadOut to server error:", err)
 			return
 		}
-		cSess.Stat.BytesSent += uint64(bytesSent)
 
 		// 释放由 tunToPayloadOut 申请的内存
 		putPayloadBuffer(pl)

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -27,6 +29,11 @@ import (
 	"github.com/Phoenix1302/BobrDobr/pkg/updater"
 	"github.com/Phoenix1302/BobrDobr/pkg/vpn"
 )
+
+func validBrowserURL(raw string) bool {
+	u, err := url.ParseRequestURI(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(raw, "\\\"\r\n\t ")
+}
 
 func getAppDataDir() string {
 	// 1. Standard Windows User Profile AppData (Roaming) for user config
@@ -77,35 +84,12 @@ func findBinaryPath(name string) string {
 		}
 	}
 
-	// 2. Secondary fallback locations (standard Program Files, AppData, dev directories)
-	progFiles := os.Getenv("ProgramFiles")
-	if progFiles == "" {
-		progFiles = `C:\Program Files`
+	// Never resolve a missing installation component through PATH or the working directory.
+	exe, err := os.Executable()
+	if err != nil {
+		return string(os.PathSeparator) + "__missing_installation__/" + name
 	}
-
-	appData := os.Getenv("LOCALAPPDATA")
-	if appData == "" {
-		home, _ := os.UserHomeDir()
-		appData = filepath.Join(home, "AppData", "Local")
-	}
-
-	fallbackCandidates := []string{
-		filepath.Join(progFiles, "BobrDobr", "bin", name),
-		filepath.Join(progFiles, "BobrDobr", name),
-		filepath.Join(appData, "Programs", "BobrDobr", "bin", name),
-		filepath.Join(appData, "Programs", "BobrDobr", name),
-		filepath.Join("bin", name),
-		filepath.Join("bin", "windows", name),
-	}
-	for _, c := range fallbackCandidates {
-		if _, err := os.Stat(c); err == nil {
-			if abs, err := filepath.Abs(c); err == nil {
-				return abs
-			}
-			return c
-		}
-	}
-	return name
+	return filepath.Join(filepath.Dir(exe), "bin", name)
 }
 
 func buildAmneziaWGConfigText(cfg *config.AmneziaWGConfig) string {
@@ -217,7 +201,7 @@ func main() {
 
 	// 0. Initialize robust persistent file logging with automatic rotation and safe stdout fallback
 	appDir := getAppDataDir()
-	logWriter, err := logger.Setup(appDir, "1.3.3")
+	logWriter, err := logger.Setup(appDir, "1.4.0")
 	if err == nil {
 		defer logWriter.Close()
 	}
@@ -296,7 +280,7 @@ func main() {
 		log.Printf("[ВНИМАНИЕ] Не удалось автоматически повысить привилегии: продолжение работы")
 	}
 
-	log.Println("[БОБР] Запуск БобрДобр VPN v1.3.3 (Go Native Engine)...")
+	log.Println("[БОБР] Запуск БобрДобр VPN v1.4.0 (Go Native Engine)...")
 
 	// 2. Initialize encrypted configuration store
 	store, err := config.NewStore(configPath)
@@ -304,6 +288,9 @@ func main() {
 		log.Printf("[ПРОТЕЧКА] Ошибка загрузки хранилища конфигураций: %v", err)
 	}
 
+	if store == nil {
+		return
+	}
 	// 3. Initialize Adapter Manager (Ping-Pong rotation bobr0 <-> bobr1)
 	adapterMgr := netadapter.NewAdapterManager()
 
@@ -398,7 +385,6 @@ func main() {
 		}()
 	}
 
-
 	// Start IPC server to listen for future conflict / activation signals
 	ipcCtx, cancelIPC := context.WithCancel(context.Background())
 	defer cancelIPC()
@@ -452,9 +438,156 @@ func main() {
 	var activeProfileID string
 	var activeProfileName string
 	var activeBypassDomains []string
+	var activeBypass bool
 	var isRunning bool
 	var isSwitching bool
 	var tunnelConnected bool
+	netDetector := vpn.NewNetworkDetector()
+	var probeMu sync.Mutex
+	var subscriptionMu sync.Mutex
+	var subscriptionRevision uint64
+	var probeInFlight bool
+
+	hasActiveSubscription := func(st config.Settings, profiles []config.Profile) bool {
+		if strings.TrimSpace(st.SubscriptionURL) != "" {
+			return true
+		}
+		for _, p := range profiles {
+			if p.IsSubscription || p.SubID != "" {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Optional local override file for testing (never committed to git).
+	type localBypassOverride struct {
+		WSURL             string `json:"ws_url"`
+		WSAuthSecret      string `json:"ws_auth_secret"`
+		WSMode            string `json:"ws_mode"`
+		WSPingIntervalSec int    `json:"ws_ping_interval_sec"`
+	}
+	loadLocalBypassOverride := func() localBypassOverride {
+		var ov localBypassOverride
+		ovPath := filepath.Join(appDir, "ws_bypass.local.json")
+		data, err := os.ReadFile(ovPath)
+		if err != nil {
+			return ov
+		}
+		// Strip optional UTF-8 BOM (e.g. written by Windows PowerShell Set-Content -Encoding UTF8).
+		data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
+		if err := json.Unmarshal(data, &ov); err != nil {
+			log.Printf("[БОБР] Предупреждение: не удалось разобрать %s: %v", ovPath, err)
+			return ov
+		}
+		ov.WSURL = strings.TrimSpace(ov.WSURL)
+		ov.WSAuthSecret = strings.TrimSpace(ov.WSAuthSecret)
+		ov.WSMode = strings.TrimSpace(ov.WSMode)
+		return ov
+	}
+
+	resolveBypassCreds := func() (wsURL, wsSecret, wsMode string, pingSec int, ok bool) {
+		shared := store.GetSubscriptionBypass()
+		if !shared.Available() {
+			ov := loadLocalBypassOverride()
+			shared = config.SubscriptionBypass(ov)
+		}
+		return shared.WSURL, shared.WSAuthSecret, shared.WSMode, shared.WSPingIntervalSec, shared.Available()
+	}
+	findPreferredOCProfile := func(profiles []config.Profile, preferredID string) *config.Profile {
+		for i := range profiles {
+			if profiles[i].ID == preferredID && profiles[i].Protocol == config.ProtocolOpenConnect {
+				return &profiles[i]
+			}
+		}
+		for i := range profiles {
+			if profiles[i].IsSubscription && profiles[i].Protocol == config.ProtocolOpenConnect {
+				return &profiles[i]
+			}
+		}
+		for i := range profiles {
+			if profiles[i].Protocol == config.ProtocolOpenConnect {
+				return &profiles[i]
+			}
+		}
+		return nil
+	}
+
+	emitBypassStatus := func() {
+		st, _ := store.GetSettings()
+		profiles, _ := store.ListProfiles()
+		hasSub := hasActiveSubscription(st, profiles)
+		ocProf := findPreferredOCProfile(profiles, st.ActiveProfileID)
+		_, _, _, _, hasCreds := resolveBypassCreds()
+		cached := netDetector.Cached()
+		tunnelMu.Lock()
+		curBypass := activeBypass
+		tunnelMu.Unlock()
+		ui.Emit("bypassStatusUpdated", map[string]interface{}{
+			"hasSubscription":    hasSub,
+			"hasOpenConnect":     ocProf != nil,
+			"bypassAvailable":    hasSub && ocProf != nil && hasCreds,
+			"bypassMode":         config.NormalizeBypassMode(st.BypassMode),
+			"bypassActive":       curBypass,
+			"networkState":       string(cached.State),
+			"vpnReachable":       cached.VPNReachable,
+			"referenceReachable": cached.ReferenceReachable,
+		})
+	}
+
+	runNetworkProbe := func(reason string, onlyIfIdle bool) {
+		probeMu.Lock()
+		if probeInFlight {
+			probeMu.Unlock()
+			return
+		}
+		probeInFlight = true
+		probeMu.Unlock()
+
+		go func() {
+			defer crash.Recover("runNetworkProbe")
+			defer func() {
+				probeMu.Lock()
+				probeInFlight = false
+				probeMu.Unlock()
+			}()
+
+			st, _ := store.GetSettings()
+			profiles, _ := store.ListProfiles()
+			hasSub := hasActiveSubscription(st, profiles)
+			mode := config.NormalizeBypassMode(st.BypassMode)
+			ocProf := findPreferredOCProfile(profiles, st.ActiveProfileID)
+			_, _, _, _, hasCreds := resolveBypassCreds()
+			if !hasSub || mode != config.BypassModeAuto || ocProf == nil || !hasCreds {
+				emitBypassStatus()
+				return
+			}
+			if onlyIfIdle {
+				tunnelMu.Lock()
+				busy := isRunning || tunnelConnected || amneziaSup.IsRunning() || openconnectSup.IsRunning()
+				tunnelMu.Unlock()
+				if busy {
+					return
+				}
+			}
+			host, port, ok := vpn.ResolveProbeTarget(profiles, st.ActiveProfileID)
+			if !ok {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			res := netDetector.Probe(ctx, host, port)
+			ui.Log(fmt.Sprintf("Проверка доступности сети завершена: state=%s (vpn=%t, ref=%t)", res.State, res.VPNReachable, res.ReferenceReachable), "БОБР")
+			emitBypassStatus()
+
+			if res.State == vpn.NetEnvRestricted {
+				ui.Emit("bypassOffer", map[string]interface{}{
+					"reason":  reason,
+					"message": "Прямое подключение сейчас недоступно. Включите обход, затем нажмите «Подключить» у нужного профиля OpenConnect.",
+				})
+			}
+		}()
+	}
 
 	// Stop any running tunnel
 	var stopCurrentTunnel func()
@@ -511,6 +644,12 @@ func main() {
 			tag := "БОБР"
 			stateChanged := false
 
+			// Diagnostic log lines from backup channel shim do not mutate state or tray.
+			if ev.Channel == "diag" {
+				ui.Log(ev.Message, "ДИАГ")
+				return
+			}
+
 			stateMu.Lock()
 			if ev.State != lastState {
 				lastState = ev.State
@@ -529,9 +668,21 @@ func main() {
 			if curProfName == "" {
 				curProfName = "Основной"
 			}
+			curBypass := activeBypass
 			wasConnected := tunnelConnected
 
-			if ev.State == vpn.StateConnected {
+			if ev.State == vpn.StateChecking || ev.State == vpn.StateRecovering {
+				isRunning = true
+				tunnelConnected = false
+				if systemTray != nil && stateChanged {
+					label := "Проверка связи"
+					if ev.State == vpn.StateRecovering {
+						label = "Восстановление соединения"
+					}
+					systemTray.SetStatus(false, "")
+					systemTray.SetTooltip("БобрДобр VPN — " + label + ": " + curProfName)
+				}
+			} else if ev.State == vpn.StateConnected {
 				tag = "ПЛОТИНА"
 				isRunning = true
 				tunnelConnected = true
@@ -539,7 +690,7 @@ func main() {
 					systemTray.SetStatus(true, curProfName)
 				}
 
-				if !wasConnected {
+				if !wasConnected && !strings.Contains(ev.Message, "[health] restored") {
 					settings, _ := store.GetSettings()
 					if settings.Notifications && systemTray != nil {
 						systemTray.ShowActionNotification(
@@ -572,6 +723,7 @@ func main() {
 					isRunning = false
 					tunnelConnected = false
 					activeBypassDomains = nil
+					activeBypass = false
 					if systemTray != nil {
 						systemTray.SetStatus(false, "")
 					}
@@ -620,12 +772,16 @@ func main() {
 				tunnelMu.Unlock()
 
 				ui.Emit("stateChange", map[string]interface{}{
-					"status":    strings.ToLower(string(ev.State)),
-					"message":   ev.Message,
-					"protocol":  curProto,
-					"adapter":   curAdapter,
-					"profileId": curProfID,
+					"status":       strings.ToLower(string(ev.State)),
+					"message":      ev.Message,
+					"protocol":     curProto,
+					"adapter":      curAdapter,
+					"profileId":    curProfID,
+					"bypassActive": curBypass,
 				})
+				if ev.State == vpn.StateError && !curBypass && !vpn.IsAuthError(ev.Message) {
+					runNetworkProbe("after_failure", false)
+				}
 			}
 		}
 	}
@@ -665,6 +821,7 @@ func main() {
 		if !switching {
 			isRunning = false
 			activeBypassDomains = nil
+			activeBypass = false
 			if systemTray != nil {
 				systemTray.SetStatus(false, "")
 			}
@@ -672,7 +829,6 @@ func main() {
 		tunnelMu.Unlock()
 	}
 
-	// Start tunnel for given profile
 	startProfileTunnel := func(p config.Profile) {
 		go func() {
 			defer crash.Recover(fmt.Sprintf("startProfileTunnel(%s)", p.Name))
@@ -680,8 +836,12 @@ func main() {
 			transitionMu.Lock()
 			defer transitionMu.Unlock()
 
+			st, _ := store.GetSettings()
+			profilesAll, _ := store.ListProfiles()
+			hasSub := hasActiveSubscription(st, profilesAll)
+			bypassMode := config.NormalizeBypassMode(st.BypassMode)
+
 			if p.IsSubscription {
-				st, _ := store.GetSettings()
 				if allowed, blockReason := canConnectProfile(p, st.SubscriptionStatus, st.SubscriptionExpiresAt, time.Now()); !allowed {
 					ui.Log(blockReason, "ОШИБКА")
 					ui.Emit("toastError", map[string]interface{}{
@@ -699,6 +859,43 @@ func main() {
 					})
 					return
 				}
+			}
+
+			useBypass := false
+			var wsURL, wsSecret, wsMode string
+			var wsPingSec int
+			if hasSub && bypassMode == config.BypassModeOn {
+				if p.Protocol != config.ProtocolOpenConnect {
+					msg := "В режиме обхода ограничений доступен только профиль OpenConnect"
+					ui.Log(msg, "ВНИМАНИЕ")
+					ui.Emit("toastError", map[string]interface{}{"message": msg})
+					tunnelMu.Lock()
+					isSwitching = false
+					tunnelMu.Unlock()
+					ui.Emit("stateChange", map[string]interface{}{
+						"status":    "disconnected",
+						"message":   msg,
+						"profileId": p.ID,
+					})
+					return
+				}
+				var hasCreds bool
+				wsURL, wsSecret, wsMode, wsPingSec, hasCreds = resolveBypassCreds()
+				if !hasCreds {
+					msg := "Резервный канал не настроен для этой подписки"
+					ui.Log(msg, "ОШИБКА")
+					ui.Emit("toastError", map[string]interface{}{"message": msg})
+					tunnelMu.Lock()
+					isSwitching = false
+					tunnelMu.Unlock()
+					ui.Emit("stateChange", map[string]interface{}{
+						"status":    "disconnected",
+						"message":   msg,
+						"profileId": p.ID,
+					})
+					return
+				}
+				useBypass = true
 			}
 
 			tunnelMu.Lock()
@@ -738,18 +935,24 @@ func main() {
 			activeProfileID = p.ID
 			activeProfileName = p.Name
 			activeBypassDomains = bypassList
+			activeBypass = useBypass
 			isSwitching = false
 			currentAdapter := activeAdapter
 			tunnelMu.Unlock()
 
-			ui.Log(fmt.Sprintf("Запуск гидротурбины для профиля '%s' [%s] через адаптер %s...", p.Name, p.Protocol, currentAdapter), "БОБР")
+			if useBypass {
+				ui.Log(fmt.Sprintf("Запуск профиля '%s' в режиме обхода ограничений (резервный канал)...", p.Name), "БОБР")
+			} else {
+				ui.Log(fmt.Sprintf("Запуск гидротурбины для профиля '%s' [%s] через адаптер %s...", p.Name, p.Protocol, currentAdapter), "БОБР")
+			}
 
 			ui.Emit("stateChange", map[string]interface{}{
-				"status":    "connecting",
-				"message":   fmt.Sprintf("Подключение к %s...", p.Server),
-				"protocol":  p.Protocol,
-				"adapter":   currentAdapter,
-				"profileId": p.ID,
+				"status":       "connecting",
+				"message":      fmt.Sprintf("Подключение к %s...", p.Server),
+				"protocol":     p.Protocol,
+				"adapter":      currentAdapter,
+				"profileId":    p.ID,
+				"bypassActive": useBypass,
 			})
 
 			ctx := context.Background()
@@ -759,25 +962,36 @@ func main() {
 					camo = p.OpenConnect.Camouflage
 				}
 				cfg := vpn.OpenConnectConfig{
-					BinaryPath:       openconnectBin,
-					Server:           p.OpenConnect.Server,
-					Port:             p.OpenConnect.Port,
-					Username:         p.OpenConnect.Username,
-					Password:         p.OpenConnect.Password,
-					Protocol:         p.OpenConnect.Protocol,
-					CamouflageSecret: camo,
-					Script:           vpncScript,
-					InterfaceName:    currentAdapter,
-					PhysicalGateway:  physGw,
+					BinaryPath:        openconnectBin,
+					Server:            p.OpenConnect.Server,
+					Port:              p.OpenConnect.Port,
+					Username:          p.OpenConnect.Username,
+					Password:          p.OpenConnect.Password,
+					Protocol:          p.OpenConnect.Protocol,
+					CamouflageSecret:  camo,
+					Group:             p.OpenConnect.AuthGroup,
+					Script:            vpncScript,
+					InterfaceName:     currentAdapter,
+					PhysicalGateway:   physGw,
+					NoDTLS:            useBypass,
+					WSBypass:          useBypass,
+					WSURL:             wsURL,
+					WSAuthSecret:      wsSecret,
+					WSMode:            wsMode,
+					WSPingIntervalSec: wsPingSec,
 				}
 				if err := openconnectSup.Start(ctx, cfg); err != nil {
+					tunnelMu.Lock()
+					activeBypass = false
+					tunnelMu.Unlock()
 					ui.Log(fmt.Sprintf("Ошибка запуска OpenConnect: %v", err), "ПРОТЕЧКА")
 					ui.Emit("stateChange", map[string]interface{}{
-						"status":    "error",
-						"message":   err.Error(),
-						"protocol":  p.Protocol,
-						"adapter":   currentAdapter,
-						"profileId": p.ID,
+						"status":       "error",
+						"message":      err.Error(),
+						"protocol":     p.Protocol,
+						"adapter":      currentAdapter,
+						"profileId":    p.ID,
+						"bypassActive": false,
 					})
 				}
 			} else if p.AmneziaConfig != nil || p.RawConfig != "" {
@@ -869,7 +1083,7 @@ func main() {
 	}
 
 	// Helper to handle subscription status transitions and enforcement
-	handleSubscriptionStateChange := func(st *config.Settings, status string, srvErr *subscription.ServerError, info *subscription.SubscriptionInfo) {
+	handleSubscriptionStateChange := func(st *config.Settings, status string, srvErr *subscription.ServerError, info *subscription.SubscriptionInfo) bool {
 		if st == nil {
 			cur, _ := store.GetSettings()
 			st = &cur
@@ -877,7 +1091,7 @@ func main() {
 
 		if status == "ratelimit" {
 			ui.Log("Сработала защита от частых запросов (429). Используются кэшированные профили.", "ВНИМАНИЕ")
-			return
+			return false
 		}
 
 		// Check if VPN is currently connected to a subscription profile
@@ -932,7 +1146,17 @@ func main() {
 			}
 		}
 		st.LastSyncTime = time.Now()
-		_ = store.SaveSettings(*st)
+		var shared config.SubscriptionBypass
+		var incoming []config.Profile
+		if status == "active" && info != nil {
+			shared = info.Bypass
+			incoming = info.Profiles
+		}
+		if err := store.SaveSubscription(*st, shared, incoming); err != nil {
+			ui.Log("Не удалось сохранить настройки подписки: "+err.Error(), "ОШИБКА")
+			return false
+		}
+		emitBypassStatus()
 
 		// Determine cabinet_url and message
 		cabinetURL := ""
@@ -1005,6 +1229,7 @@ func main() {
 			"profiles":        updatedProfiles,
 			"activeProfileId": st.ActiveProfileID,
 		})
+		return true
 	}
 
 	// Register GUI handlers
@@ -1122,7 +1347,12 @@ func main() {
 				time.Sleep(1500 * time.Millisecond)
 				subClient := subscription.NewClient(subscription.WithTimeout(15 * time.Second))
 				info, err := subClient.FetchSubscription(context.Background(), subURL)
+				subscriptionMu.Lock()
+				defer subscriptionMu.Unlock()
 				st, _ := store.GetSettings()
+				if st.SubscriptionURL != subURL || subscriptionRevision != 0 {
+					return
+				}
 				if err != nil {
 					log.Printf("[БОБР] Фоновая синхронизация подписки: %v", err)
 					var srvErr *subscription.ServerError
@@ -1150,10 +1380,9 @@ func main() {
 					return
 				}
 
-				for _, p := range info.Profiles {
-					_ = store.SaveSubscriptionProfile(p)
+				if !handleSubscriptionStateChange(&st, "active", nil, info) {
+					return
 				}
-				handleSubscriptionStateChange(&st, "active", nil, info)
 
 				if !info.ExpiresAt.IsZero() && info.ExpiresAt.Year() > 1 {
 					diffDays := calculateDaysLeft(info.ExpiresAt)
@@ -1207,6 +1436,13 @@ func main() {
 				"mode": mode,
 			})
 		}
+		emitBypassStatus()
+		// Non-blocking background network probe when idle in Auto mode.
+		go func() {
+			defer crash.Recover("Startup network probe")
+			time.Sleep(1800 * time.Millisecond)
+			runNetworkProbe("precheck", true)
+		}()
 	})
 
 	ui.On("toggleTunnel", func(payload json.RawMessage) {
@@ -1269,6 +1505,13 @@ func main() {
 			p, err := store.GetProfile(req.ID)
 			if err == nil {
 				settings, _ := store.GetSettings()
+				if p.Protocol != config.ProtocolOpenConnect && settings.BypassMode == config.BypassModeOn {
+					profiles, _ := store.ListProfiles()
+					if hasActiveSubscription(settings, profiles) {
+						ui.Emit("toastError", map[string]interface{}{"message": "В режиме обхода доступны только подключения OpenConnect"})
+						return
+					}
+				}
 				if allowed, blockReason := canConnectProfile(p, settings.SubscriptionStatus, settings.SubscriptionExpiresAt, time.Now()); !allowed {
 					ui.Log(blockReason, "ОШИБКА")
 					ui.Emit("toastError", map[string]interface{}{
@@ -1289,6 +1532,49 @@ func main() {
 				startProfileTunnel(p)
 			}
 		}
+	})
+
+	ui.On("getBypassStatus", func(payload json.RawMessage) {
+		emitBypassStatus()
+	})
+
+	ui.On("checkNetworkBypass", func(payload json.RawMessage) {
+		runNetworkProbe("manual", true)
+	})
+
+	saveBypassMode := func(st config.Settings, mode string) {
+		st.BypassMode = mode
+		if err := store.SaveSettings(st); err != nil {
+			ui.Emit("toastError", map[string]interface{}{"message": "Не удалось сохранить режим обхода"})
+			return
+		}
+		ui.Emit("settingsLoaded", st)
+		emitBypassStatus()
+	}
+	ui.On("disableBypass", func(payload json.RawMessage) {
+		st, err := store.GetSettings()
+		if err != nil {
+			ui.Emit("toastError", map[string]interface{}{"message": "Не удалось прочитать настройки"})
+			return
+		}
+		saveBypassMode(st, config.BypassModeOff)
+	})
+	ui.On("enableBypass", func(payload json.RawMessage) {
+		st, _ := store.GetSettings()
+		profiles, _ := store.ListProfiles()
+		if !hasActiveSubscription(st, profiles) {
+			ui.Emit("toastError", map[string]interface{}{"message": "Режим обхода ограничений доступен только при активной подписке"})
+			return
+		}
+		if findPreferredOCProfile(profiles, st.ActiveProfileID) == nil {
+			ui.Emit("toastError", map[string]interface{}{"message": "Не найден профиль OpenConnect для резервного канала"})
+			return
+		}
+		if _, _, _, _, ok := resolveBypassCreds(); !ok {
+			ui.Emit("toastError", map[string]interface{}{"message": "Резервный канал не настроен для этой подписки"})
+			return
+		}
+		saveBypassMode(st, config.BypassModeOn)
 	})
 
 	ui.On("selectProfile", func(payload json.RawMessage) {
@@ -1359,7 +1645,7 @@ func main() {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
-			ui.Log(fmt.Sprintf("Проверка статуса подписки %s...", req.URL), "БОБР")
+			ui.Log("Проверка статуса подписки...", "БОБР")
 			subClient := subscription.NewClient(subscription.WithTimeout(10 * time.Second))
 			info, err := subClient.FetchSubscription(ctx, req.URL)
 			if err != nil {
@@ -1442,9 +1728,18 @@ func main() {
 			URL string `json:"url"`
 		}
 		if err := json.Unmarshal(payload, &req); err == nil && req.URL != "" {
-			ui.Log(fmt.Sprintf("Синхронизация подписки с %s...", req.URL), "БОБР")
+			ui.Log("Синхронизация подписки...", "БОБР")
+			subscriptionMu.Lock()
+			subscriptionRevision++
+			revision := subscriptionRevision
+			subscriptionMu.Unlock()
 			subClient := subscription.NewClient()
 			info, err := subClient.FetchSubscription(context.Background(), req.URL)
+			subscriptionMu.Lock()
+			defer subscriptionMu.Unlock()
+			if revision != subscriptionRevision {
+				return
+			}
 			st, _ := store.GetSettings()
 			st.SubscriptionURL = req.URL
 
@@ -1479,16 +1774,17 @@ func main() {
 				return
 			}
 
-			for _, p := range info.Profiles {
-				_ = store.SaveSubscriptionProfile(p)
+			if !handleSubscriptionStateChange(&st, "active", nil, info) {
+				return
 			}
-			handleSubscriptionStateChange(&st, "active", nil, info)
 			ui.Log(fmt.Sprintf("Подписка обновлена: загружено %d профилей", len(info.Profiles)), "ПЛОТИНА")
 		}
 	})
 
-
 	ui.On("deleteSubscription", func(payload json.RawMessage) {
+		subscriptionMu.Lock()
+		defer subscriptionMu.Unlock()
+		subscriptionRevision++
 		ui.Log("Удаление подписки и связанных подключений...", "БОБР")
 		profiles, _ := store.ListProfiles()
 
@@ -1501,11 +1797,10 @@ func main() {
 		shouldDisconnect := false
 
 		for _, p := range profiles {
-			if p.IsSubscription || p.SubID != "" || strings.HasSuffix(strings.ToLower(p.Name), "-sub") {
+			if p.IsSubscription || p.SubID != "" {
 				if running && (p.ID == activeID || p.ID == settings.ActiveProfileID) {
 					shouldDisconnect = true
 				}
-				_ = store.DeleteProfile(p.ID)
 			}
 		}
 
@@ -1516,12 +1811,10 @@ func main() {
 			}
 		}
 
-		settings.SubscriptionURL = ""
-		settings.SubscriptionToken = ""
-		settings.SubscriptionUsername = ""
-		settings.SubscriptionServer = ""
-		settings.SubscriptionExpiresAt = time.Time{}
-		_ = store.SaveSettings(settings)
+		if err := store.DeleteSubscription(); err != nil {
+			ui.Log("Не удалось удалить подписку: "+err.Error(), "ОШИБКА")
+			return
+		}
 
 		updatedProfiles, _ := store.ListProfiles()
 		updatedSettings, _ := store.GetSettings()
@@ -1538,6 +1831,7 @@ func main() {
 				"last_sync":  "Не проводилась",
 			},
 		})
+		emitBypassStatus()
 		ui.Log("Подписка удалена. Ручные подключения сохранены.", "БОБР")
 	})
 
@@ -1653,8 +1947,7 @@ func main() {
 				targetURL = "https://example.com/cloud"
 			}
 		}
-		ui.Log(fmt.Sprintf("Открытие ссылки в браузере: %s", targetURL), "БОБР")
-		if runtime.GOOS == "windows" {
+		if runtime.GOOS == "windows" && validBrowserURL(targetURL) {
 			_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL).Start()
 		}
 	})
@@ -1664,8 +1957,7 @@ func main() {
 			URL string `json:"url"`
 		}
 		_ = json.Unmarshal(payload, &req)
-		if req.URL != "" && runtime.GOOS == "windows" {
-			ui.Log(fmt.Sprintf("Открытие внешней ссылки: %s", req.URL), "БОБР")
+		if validBrowserURL(req.URL) && runtime.GOOS == "windows" {
 			_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", req.URL).Start()
 		}
 	})
@@ -1784,6 +2076,9 @@ func main() {
 			cur.AutoConnect = newSettings.AutoConnect
 			cur.Notifications = newSettings.Notifications
 			cur.CheckUpdates = newSettings.CheckUpdates
+			if newSettings.BypassMode != "" {
+				cur.BypassMode = config.NormalizeBypassMode(newSettings.BypassMode)
+			}
 			_ = store.SaveSettings(cur)
 			if errAutoStart := gui.SetAutoStart(cur.AutoStart); errAutoStart != nil {
 				log.Printf("[БОБР] Ошибка установки автозапуска (%v): %v", cur.AutoStart, errAutoStart)
@@ -1792,6 +2087,10 @@ func main() {
 			}
 			ui.Log("Настройки программы успешно обновлены", "БОБР")
 			ui.Emit("settingsLoaded", cur)
+			emitBypassStatus()
+			if cur.BypassMode == config.BypassModeAuto {
+				runNetworkProbe("precheck", true)
+			}
 		}
 	})
 
@@ -1848,7 +2147,7 @@ func main() {
 		}
 	})
 
-	currentAppVersion := "1.3.3"
+	currentAppVersion := "1.4.0"
 
 	ui.On("checkUpdate", func(payload json.RawMessage) {
 		ui.Log("Проверка обновлений на сервере...", "БОБР")
@@ -1878,31 +2177,26 @@ func main() {
 		}()
 	})
 
-	ui.On("downloadUpdate", func(payload json.RawMessage) {
-		var req struct {
-			URL string `json:"url"`
+	var updateMu sync.Mutex
+	ui.On("downloadUpdate", func(_ json.RawMessage) {
+		if !updateMu.TryLock() {
+			return
 		}
-		_ = json.Unmarshal(payload, &req)
 		ui.Log("Загрузка пакета обновления...", "БОБР")
 
 		go func() {
 			defer crash.Recover("downloadUpdate")
+			defer updateMu.Unlock()
 			ctx := context.Background()
-			dlURL := req.URL
-			if dlURL == "" {
-				rel, _, err := updater.CheckUpdate(ctx, "", currentAppVersion)
-				if err == nil && rel != nil {
-					dlURL = rel.DownloadURL
-				}
-			}
-			if dlURL == "" {
+			release, newer, err := updater.CheckUpdate(ctx, "", currentAppVersion)
+			if err != nil || !newer || release == nil || release.DownloadURL == "" {
 				ui.Log("Не найден URL для скачивания обновления", "ПРОТЕЧКА")
 				ui.Emit("downloadError", map[string]string{"error": "Не найден URL для скачивания обновления"})
 				return
 			}
 
 			ui.Emit("downloadProgress", map[string]int{"percent": 0})
-			installerPath, err := updater.DownloadInstaller(ctx, dlURL, func(percent int) {
+			installerPath, err := updater.DownloadInstaller(ctx, release, func(percent int) {
 				ui.Emit("downloadProgress", map[string]int{"percent": percent})
 			})
 			if err != nil {
@@ -1914,17 +2208,16 @@ func main() {
 			ui.Log(fmt.Sprintf("Обновление загружено: %s. Запуск установщика...", installerPath), "ПЛОТИНА")
 			time.Sleep(500 * time.Millisecond)
 
+			if err := updater.LaunchInstallerAndExit(installerPath, release, false); err != nil {
+				ui.Log(fmt.Sprintf("Ошибка запуска установщика: %v", err), "ПРОТЕЧКА")
+				ui.Emit("downloadError", map[string]string{"error": err.Error()})
+				return
+			}
 			stopCurrentTunnel()
 			if systemTray != nil {
 				systemTray.Destroy()
 			}
 			_ = instance.Release()
-
-			if err := updater.LaunchInstallerAndExit(installerPath, false); err != nil {
-				ui.Log(fmt.Sprintf("Ошибка запуска установщика: %v", err), "ПРОТЕЧКА")
-				ui.Emit("downloadError", map[string]string{"error": err.Error()})
-				return
-			}
 			ui.Close()
 			os.Exit(0)
 		}()

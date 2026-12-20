@@ -26,6 +26,11 @@ func TestOpenConnect_ParseLine(t *testing.T) {
 		expectedState State
 	}{
 		{
+			name:          "Closing the interface is never a connection",
+			line:          "Tunnel interface closed, session terminated cleanly.",
+			expectedState: StateDisconnecting,
+		},
+		{
 			name:          "Attempting to connect emits Connecting",
 			line:          "Attempting to connect to server 1.2.3.4:443",
 			expectedState: StateConnecting,
@@ -101,6 +106,95 @@ func TestOpenConnect_ParseLine(t *testing.T) {
 
 			if ev.State != tc.expectedState {
 				t.Errorf("for line %q, expected state %s, got %s", tc.line, tc.expectedState, ev.State)
+			}
+		})
+	}
+}
+
+func TestWorkerRecovery(t *testing.T) {
+	for _, mode := range []string{"stop", "success", "auth", "exhaust", "internal", "bye", "permanent"} {
+		t.Run(mode, func(t *testing.T) {
+			s := NewOpenConnectSupervisor("openconnect-worker.exe", nil)
+			s.retryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+			if mode == "stop" {
+				s.retryDelays[0] = time.Hour
+			}
+			attempts := 0
+			s.SetCmdFactory(func(ctx context.Context, name string, args ...string) *exec.Cmd {
+				attempts++
+				if attempts == 1 {
+					ready := "echo '[openconnect-worker] CSTP tunnel established and ready.'; "
+					switch mode {
+					case "internal":
+						return exec.Command("sh", "-c", ready+"echo '[WSSHIM] reattached gen=2'; echo '[health] checking'; echo '[health] restored'; cat >/dev/null")
+					case "bye":
+						return exec.Command("sh", "-c", ready+"echo 'Session terminated by server'; exit 0")
+					}
+					return exec.Command("sh", "-c", ready+"echo '[WSSHIM] HTTP 403 auxiliary'; exit 75")
+				}
+				switch mode {
+				case "auth":
+					return exec.Command("sh", "-c", "echo 'authentication failed'; exit 1")
+				case "success":
+					return exec.Command("sh", "-c", `test "$BOBR_VERIFY_RECOVERY" = 1 || exit 77; echo '[openconnect-worker] CSTP tunnel established and ready.'; cat >/dev/null`)
+				case "permanent":
+					return exec.Command("sh", "-c", "exit 77")
+				default:
+					return exec.Command("sh", "-c", "exit 1")
+				}
+			})
+			events := make(chan State, 32)
+			s.AddListener(func(ev Event) {
+				if strings.Contains(ev.Message, "private-key") {
+					t.Error("URL secret in log")
+				}
+				events <- ev.State
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			if err := s.Start(ctx, OpenConnectConfig{Server: "vpn.example.com", CamouflageSecret: "private-key"}); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Stop(ctx)
+			wait := func(state State) {
+				for {
+					select {
+					case got := <-events:
+						if got == state {
+							return
+						}
+					case <-ctx.Done():
+						t.Fatalf("timeout waiting for %s", state)
+					}
+				}
+			}
+			if mode != "internal" && mode != "bye" {
+				wait(StateRecovering)
+			}
+			expected := 2
+			switch mode {
+			case "internal":
+				expected = 1
+				wait(StateChecking)
+				wait(StateConnected)
+			case "bye":
+				expected = 1
+				wait(StateDisconnected)
+			case "success":
+				wait(StateConnected)
+			case "stop":
+				expected = 1
+			case "exhaust":
+				expected = 3
+				wait(StateDisconnected)
+			case "auth", "permanent":
+				wait(StateDisconnected)
+			}
+			if err := s.Stop(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if attempts != expected || s.IsRunning() {
+				t.Fatalf("attempts=%d expected %d", attempts, expected)
 			}
 		})
 	}
