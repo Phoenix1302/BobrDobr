@@ -329,11 +329,12 @@ func (s *wsSession) lifecycleLoop() error {
 			continue
 		default:
 		}
-		now := time.Now()
-		if err := s.onTime(now); err != nil {
+		if err := s.onTime(time.Now()); err != nil {
 			return err
 		}
-		s.schedule(now)
+		// onTime may block in replace. Arm replay progress from reattachment,
+		// without moving the overall recovery deadline.
+		s.schedule(time.Now())
 		due := s.nextReport
 		ackDue, nackDue := s.ackDue, s.nackDeadline()
 		if s.writing || !s.wakeWrite.IsZero() {

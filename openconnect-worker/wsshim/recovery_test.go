@@ -654,3 +654,158 @@ func TestDuplexRotationUnderLoad(t *testing.T) {
 		t.Fatal("incomplete duplex rotation")
 	}
 }
+
+// Only a missing cumulative ACK triggers the first reconnect. Keep the
+// original WS open through the probe, then stall the next HTTP 101 long
+// enough to exhaust a progress timer armed before the Upgrade.
+func TestSlowProgressReconnect(t *testing.T) {
+	const (
+		progress     = 100 * time.Millisecond
+		upgradeDelay = 2 * progress
+		grace        = 600 * time.Millisecond
+		original     = "abcdefgh"
+		next         = "ijkl"
+		partial      = 2
+	)
+	for _, mode := range []string{"ack", "no-ack", "repeated-upgrade"} {
+		t.Run(mode, func(t *testing.T) {
+			var probed, replayed atomic.Bool
+			var upgrades atomic.Int32
+			var reconnectAt, attachedAt time.Time
+			// Only the first two generations write timestamps. Buffered events
+			// also let the test distinguish an early close from an Upgrade failure.
+			reconnect := make(chan time.Time, 1)
+			attached := make(chan time.Time, 1)
+			delivered := make(chan string, 1)
+			cfg := Config{progressTimeout: progress, ReconnectGrace: grace}
+			g := startGateway(t, cfg, func(n int, w http.ResponseWriter, r *http.Request) {
+				if n == 2 {
+					if !probed.Load() || r.URL.Query().Get("ack") != "1" {
+						t.Error("reconnect without progress probe or RX position")
+						return
+					}
+					reconnect <- time.Now()
+					time.Sleep(upgradeDelay)
+				} else if n > 2 {
+					if mode != "repeated-upgrade" || n > 30 {
+						t.Error("unexpected reconnect")
+						http.Error(w, "stop", 403)
+						return
+					}
+					time.Sleep(35 * time.Millisecond)
+				}
+				c, rw, err := serverUpgrade(w, r)
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(3 * time.Second))
+				if n >= 2 {
+					upgrades.Add(1)
+				}
+				if n == 2 {
+					attached <- time.Now()
+				}
+				for {
+					e := receive(rw)
+					switch e.Type {
+					case "", "close":
+						return
+					case "ping":
+						if n == 1 {
+							probed.Store(true)
+						}
+						send(rw, Envelope{Type: "pong", Ack: partial})
+					case "data":
+						b, err := base64.StdEncoding.DecodeString(e.Data)
+						if err != nil {
+							t.Error("invalid encoding")
+							return
+						}
+						if n == 1 {
+							if e.Seq != 0 || string(b) != original {
+								t.Error("unexpected first upload")
+								return
+							}
+							// The upstream accepted the full write, but the client has
+							// only learned of the first two bytes. Keep the WS alive.
+							delivered <- string(b)
+							response := data(0, "A")
+							response.Ack = partial
+							send(rw, response)
+							continue
+						}
+						if e.Seq == partial && string(b) == original[partial:] {
+							if replayed.Swap(true) && mode != "repeated-upgrade" {
+								t.Error("extra replay")
+								return
+							}
+							if mode == "repeated-upgrade" {
+								return
+							}
+							if mode == "ack" {
+								send(rw, Envelope{Type: "ack", Ack: uint64(len(original))})
+								response := data(1, "B")
+								response.Ack = uint64(len(original))
+								send(rw, response)
+							}
+							continue
+						}
+						if mode != "ack" || !replayed.Load() || e.Seq != uint64(len(original)) || string(b) != next {
+							t.Error("wrong replay or next offset")
+							return
+						}
+						stream := <-delivered
+						delivered <- stream + string(b)
+						response := data(2, "C")
+						response.Ack = uint64(len(original) + len(next))
+						send(rw, response)
+					}
+				}
+			})
+			if _, err := io.WriteString(g.local, original); err != nil {
+				t.Fatal(err)
+			}
+			g.expect(t, "A")
+			select {
+			case reconnectAt = <-reconnect:
+			case <-time.After(2 * time.Second):
+				t.Fatal("progress branch not reached")
+			}
+			select {
+			case attachedAt = <-attached:
+			case <-time.After(time.Second):
+				t.Fatal("second Upgrade failed")
+			}
+			if mode == "ack" {
+				g.expect(t, "B")
+				if _, err := io.WriteString(g.local, next); err != nil {
+					t.Fatal(err)
+				}
+				g.expect(t, "C")
+				if <-delivered != original+next || !replayed.Load() || g.connects.Load() != 2 {
+					t.Fatal("incorrect stream or reconnect count")
+				}
+				t.Logf("Upgrade=%v, replay confirmed, next write delivered on same TCP", attachedAt.Sub(reconnectAt))
+				return
+			}
+			g.local.SetReadDeadline(reconnectAt.Add(grace + 400*time.Millisecond))
+			var buf [1]byte
+			if n, err := g.local.Read(buf[:]); n != 0 || err != io.EOF {
+				t.Fatalf("expected bounded close: n=%d err=%v", n, err)
+			}
+			closed := time.Now()
+			t.Logf("close after Upgrade=%v, recovery=%v, successful reattachments=%d, replay=%t, reason=%s", closed.Sub(attachedAt), closed.Sub(reconnectAt), upgrades.Load(), replayed.Load(), g.LastError())
+			if !replayed.Load() {
+				t.Fatal("closed before replay")
+			}
+			if mode == "no-ack" {
+				if closed.Sub(attachedAt) < progress-15*time.Millisecond || closed.Sub(attachedAt) > progress+200*time.Millisecond || g.connects.Load() != 2 || g.LastError() != "WS cumulative ACK did not progress after replay" {
+					t.Fatal("incorrect replay timeout")
+				}
+			} else if upgrades.Load() < 2 || closed.Sub(reconnectAt) < grace-75*time.Millisecond || closed.Sub(reconnectAt) > grace+250*time.Millisecond {
+				t.Fatal("repeated Upgrade changed recovery budget")
+			}
+		})
+	}
+}
