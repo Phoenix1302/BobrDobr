@@ -83,7 +83,17 @@ func data(seq uint64, str string) Envelope {
 	return Envelope{Type: "data", Seq: seq, Data: base64.StdEncoding.EncodeToString([]byte(str))}
 }
 
+// Legacy gateway scenarios ignore the optional capability ping. Tests
+// that use it for zero-offset continuity read it explicitly.
 func receive(rw *bufio.ReadWriter) Envelope {
+	e := receiveMessage(rw)
+	if e.Type == "ping" && e.SR == 1 {
+		return receiveMessage(rw)
+	}
+	return e
+}
+
+func receiveMessage(rw *bufio.ReadWriter) Envelope {
 	_, b, _ := serverReadMaskedFrame(rw)
 	var env Envelope
 	json.Unmarshal(b, &env)
@@ -414,7 +424,7 @@ func TestZeroOffsetRequiresContinuity(t *testing.T) {
 				receive(rw)
 				return
 			}
-			if r.URL.Query().Get("ack") != "0" || receive(rw).Type != "ping" {
+			if r.URL.Query().Get("ack") != "0" || receiveMessage(rw).Type != "ping" {
 				t.Error("replay before proof")
 			}
 			send(rw, Envelope{Type: "pong", Ack: ack})

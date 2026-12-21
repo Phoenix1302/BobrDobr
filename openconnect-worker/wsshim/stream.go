@@ -43,6 +43,18 @@ func (s *wsSession) formatStats() string {
 		s.gen, s.txSeq, s.rxAck, s.txSeq, s.rxAck, s.rxOooCount, s.rxDupCount, len(s.rxPending), s.rxPendingBytes, s.rxQueued-s.rxAck, s.rxPeak, age(s.gapSince), s.peerAck, len(s.pending), age(s.lastData), age(s.lastPong), s.badJSON, s.badBase64)
 }
 
+// The contiguous prefix includes the in-flight TCP write. Only a later
+// buffered range proves a hole; neither slow TCP nor pong.seq is evidence.
+func (s *byteStream) missingRange() (from, to uint64, ok bool) {
+	from = s.rxQueued
+	for start := range s.rxPending {
+		if start > from && (!ok || start < to) {
+			to, ok = start, true
+		}
+	}
+	return
+}
+
 func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
 	end := seq + uint64(len(raw))
 	if end < seq {
@@ -103,7 +115,14 @@ func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
 			break
 		}
 	}
-	if len(s.rxPending) < pendingBefore {
+	if pendingBefore != 0 && len(s.rxPending) == pendingBefore {
+		// A partial fill still leaves the original hole. Preserve both the
+		// fallback deadline and the retry budget, even across short replies.
+		return nil
+	}
+	s.sr.attempts = 0
+	s.sr.retryAt = time.Time{}
+	if pendingBefore != 0 {
 		s.urgentAckAt = s.rxQueued
 	}
 	s.gapReplayed = false

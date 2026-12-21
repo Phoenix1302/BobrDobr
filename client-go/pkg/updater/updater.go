@@ -27,7 +27,7 @@ var (
 
 const (
 	DefaultGitHubRepo = "Phoenix1302/BobrDobr"
-	UserAgent         = "BobrDobr-Updater/1.4.1"
+	UserAgent         = "BobrDobr-Updater/1.4.2"
 )
 
 // ReleaseInfo holds metadata for a published application release.

@@ -14,7 +14,24 @@ import (
 	"time"
 )
 
+// SR1 is negotiated per WebSocket generation, never per local TCP stream.
+type selectiveRecovery struct {
+	probe, enabled bool
+	attempts       int
+	retryAt        time.Time
+}
+
+// Never embed Envelope: a NACK has no ACK or seq, even at offset zero.
+type nackRequest struct {
+	Type string `json:"t"`
+	SID  string `json:"sid"`
+	From uint64 `json:"gap_from"`
+	To   uint64 `json:"gap_to"`
+}
+
 type outbound struct {
+	nack     *nackRequest
+	gapStart time.Time
 	Envelope
 	end    uint64
 	binary []byte
@@ -36,6 +53,7 @@ type localRead struct {
 
 type wsSession struct {
 	byteStream
+	sr           selectiveRecovery
 	shim         *Shim
 	tcpConn      net.Conn
 	sid          string
@@ -160,7 +178,8 @@ func (s *wsSession) install(c *wsConn) {
 		s.ackDue = time.Now()
 	}
 	s.writing = false
-	s.ping, s.pong = false, false
+	s.sr = selectiveRecovery{probe: !s.raw}
+	s.ping, s.pong = s.sr.probe, false
 	s.nextPing = time.Now().Add(s.shim.cfg.PingInterval)
 	s.nextRotate = time.Now().Add(s.shim.cfg.RotateAfter)
 	s.wg.Add(2)
@@ -189,6 +208,10 @@ func (s *wsSession) install(c *wsConn) {
 			case <-ctx.Done():
 				return
 			case msg := <-out:
+				// The generation may have been detached with a message still queued.
+				if ctx.Err() != nil {
+					return
+				}
 				var err error
 				switch {
 				case msg.opcode != 0:
@@ -200,7 +223,11 @@ func (s *wsSession) install(c *wsConn) {
 				case s.raw: // no JSON controls on raw sockets
 				default:
 					var b []byte
-					b, err = json.Marshal(msg.Envelope)
+					if msg.nack != nil {
+						b, err = json.Marshal(msg.nack)
+					} else {
+						b, err = json.Marshal(msg.Envelope)
+					}
 					if len(b) > MaxYcEnvelopeBytes {
 						err = errors.New("WS envelope exceeds size limit")
 					}
@@ -308,11 +335,11 @@ func (s *wsSession) lifecycleLoop() error {
 		}
 		s.schedule(now)
 		due := s.nextReport
-		ackDue := s.ackDue
+		ackDue, nackDue := s.ackDue, s.nackDeadline()
 		if s.writing || !s.wakeWrite.IsZero() {
-			ackDue = time.Time{}
+			ackDue, nackDue = time.Time{}, time.Time{}
 		}
-		for _, t := range []time.Time{s.nextRotate, s.nextPing, ackDue, s.wakeWrite, s.gapDeadline(), s.proofDue, s.progressDue, s.recoverUntil} {
+		for _, t := range []time.Time{s.nextRotate, s.nextPing, ackDue, nackDue, s.wakeWrite, s.gapDeadline(), s.proofDue, s.progressDue, s.recoverUntil} {
 			if !t.IsZero() && t.Before(due) {
 				due = t
 			}
@@ -360,6 +387,22 @@ func (s *wsSession) gapDeadline() time.Time {
 		d = s.shim.cfg.progressTimeout
 	}
 	return s.gapSince.Add(d)
+}
+
+// A zero deadline disables the timer. Additional out-of-order packets do
+// not postpone it. No selective requests during continuity proof or replay.
+func (s *wsSession) nackDeadline() time.Time {
+	if !s.sr.enabled || s.gapSince.IsZero() || s.gapReplayed || s.reconnecting.Load() || !s.proofDue.IsZero() || s.peerAck < s.replayEnd {
+		return time.Time{}
+	}
+	switch s.sr.attempts {
+	case 0:
+		return s.gapSince.Add(100 * time.Millisecond)
+	case 1:
+		return s.sr.retryAt
+	default:
+		return time.Time{}
+	}
 }
 
 func expired(t, now time.Time) bool { return !t.IsZero() && !now.Before(t) }
@@ -551,7 +594,8 @@ func (s *wsSession) schedule(now time.Time) {
 		return
 	}
 	canSendData := s.cursor < s.txSeq && s.proofDue.IsZero()
-	if now.Before(s.nextWrite) && (s.pong || s.ping || canSendData || expired(s.ackDue, now) || s.eof) {
+	nackReady := expired(s.nackDeadline(), now)
+	if now.Before(s.nextWrite) && (s.pong || s.ping || nackReady || canSendData || expired(s.ackDue, now) || s.eof) {
 		s.wakeWrite = s.nextWrite
 		return
 	}
@@ -562,7 +606,23 @@ func (s *wsSession) schedule(now time.Time) {
 		s.pong = false
 	case s.ping:
 		msg.Type = "ping"
+		if s.sr.probe {
+			msg.SR = 1
+			s.sr.probe = false
+		}
 		s.ping = false
+	case nackReady:
+		// Resolve the nearest range only after both writer and rate limiter
+		// are ready. Nothing is enqueued while waiting for the write slot.
+		from, to, ok := s.missingRange()
+		if !ok {
+			return
+		}
+		msg.nack = &nackRequest{Type: "nack", SID: s.sid, From: from, To: to}
+		msg.gapStart = s.gapSince
+		s.writing = true
+		s.out <- msg
+		return
 	case canSendData:
 		msg = s.nextData()
 	case !s.raw && expired(s.ackDue, now) && s.rxAck > s.sentAck:
@@ -610,6 +670,18 @@ func (s *wsSession) apply(e event) error {
 		if !s.raw {
 			s.nextWrite = time.Now().Add(s.shim.cfg.timings().writeGap)
 		}
+		if msg.nack != nil {
+			// An immediate reply can close this gap before the write event.
+			if msg.gapStart == s.gapSince {
+				s.sr.attempts++
+				if s.sr.attempts == 1 {
+					s.sr.retryAt = time.Now().Add(300 * time.Millisecond)
+				} else {
+					s.sr.retryAt = time.Time{}
+				}
+			}
+			return nil
+		}
 		s.sentAck = max(s.sentAck, msg.Ack)
 		if s.sentAck >= s.urgentAckAt {
 			s.urgentAckAt = 0
@@ -637,7 +709,8 @@ func (s *wsSession) apply(e event) error {
 	}
 	var env struct {
 		Envelope
-		Ack *uint64 `json:"ack"`
+		Ack        *uint64         `json:"ack"`
+		Capability json.RawMessage `json:"sr"`
 	}
 	if json.Unmarshal(e.data, &env) != nil {
 		s.badJSON++
@@ -673,6 +746,9 @@ func (s *wsSession) apply(e event) error {
 		s.pong = true
 	case "pong":
 		s.lastPong = time.Now()
+		if !s.raw && !s.sr.probe && env.SID == s.sid && string(env.Capability) == "1" {
+			s.sr.enabled = true
+		}
 		if !s.proofDue.IsZero() {
 			return errContinuity
 		}

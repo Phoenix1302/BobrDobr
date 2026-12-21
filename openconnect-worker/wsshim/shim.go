@@ -39,6 +39,7 @@ type Envelope struct {
 	Ack  uint64 `json:"ack"`
 	Data string `json:"d,omitempty"`
 	Code int    `json:"code,omitempty"`
+	SR   int    `json:"sr,omitempty"`
 }
 
 type Config struct {
