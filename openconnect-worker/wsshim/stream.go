@@ -12,14 +12,17 @@ import (
 // Only lifecycleLoop mutates the byte windows. The reader and writer pass
 // immutable chunks; no state mutex is held during socket I/O or logging.
 type byteStream struct {
-	rxAck, sentAck         uint64
-	rxPending              map[uint64][]byte
-	rxPendingBytes         int
-	rxOooCount, rxDupCount uint64
-	gapSince, ackDue       time.Time
-	gapReplayed            bool
-	lastPong, lastData     time.Time
-	badJSON, badBase64     uint64
+	rxAck, rxQueued, sentAck uint64 // written, contiguous accepted (including active write), advertised
+	rxReady                  [][]byte
+	rxPeak                   uint64
+	urgentAckAt              uint64
+	rxPending                map[uint64][]byte
+	rxPendingBytes           int
+	rxOooCount, rxDupCount   uint64
+	gapSince, ackDue         time.Time
+	gapReplayed              bool
+	lastPong, lastData       time.Time
+	badJSON, badBase64       uint64
 
 	// [peerAck,txSeq) is retained. sentEnd includes the in-flight write,
 	// cursor is the next byte to write on the current generation.
@@ -36,8 +39,8 @@ func (s *wsSession) formatStats() string {
 		}
 		return time.Since(t).Round(time.Millisecond).String()
 	}
-	return fmt.Sprintf("gen=%d tx_bytes=%d rx_bytes=%d seq=%d ack=%d ooo=%d dup=%d pending_chunks=%d pending_bytes=%d gap_age=%s peer_ack=%d tx_pending=%d last_data=%s last_pong=%s bad_json=%d bad_base64=%d",
-		s.gen, s.txSeq, s.rxAck, s.txSeq, s.rxAck, s.rxOooCount, s.rxDupCount, len(s.rxPending), s.rxPendingBytes, age(s.gapSince), s.peerAck, len(s.pending), age(s.lastData), age(s.lastPong), s.badJSON, s.badBase64)
+	return fmt.Sprintf("gen=%d tx_bytes=%d rx_bytes=%d seq=%d ack=%d ooo=%d dup=%d pending_chunks=%d pending_bytes=%d rx_queue=%d rx_peak=%d gap_age=%s peer_ack=%d tx_pending=%d last_data=%s last_pong=%s bad_json=%d bad_base64=%d",
+		s.gen, s.txSeq, s.rxAck, s.txSeq, s.rxAck, s.rxOooCount, s.rxDupCount, len(s.rxPending), s.rxPendingBytes, s.rxQueued-s.rxAck, s.rxPeak, age(s.gapSince), s.peerAck, len(s.pending), age(s.lastData), age(s.lastPong), s.badJSON, s.badBase64)
 }
 
 func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
@@ -45,12 +48,12 @@ func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
 	if end < seq {
 		return errors.New("WS RX seq overflow")
 	}
-	if end <= s.rxAck {
+	if end <= s.rxQueued || len(raw) == 0 {
 		s.rxDupCount++
 		return nil
 	}
-	if seq > s.rxAck {
-		if seq-s.rxAck > DefaultMaxRxLookahead {
+	if seq > s.rxQueued {
+		if seq-s.rxQueued > DefaultMaxRxLookahead {
 			return errors.New("WS RX gap exceeded lookahead")
 		}
 		prev := s.rxPending[seq]
@@ -59,34 +62,37 @@ func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
 			return nil
 		}
 		n := s.rxPendingBytes + len(raw) - len(prev)
-		if n > DefaultMaxRxReorderBytes || prev == nil && len(s.rxPending) >= DefaultMaxRxReorderChunks {
+		if uint64(n)+s.rxQueued-s.rxAck > defaultRxLimit || prev == nil && len(s.rxPending) >= DefaultMaxRxReorderChunks {
 			return errors.New("WS RX reorder buffer overflow")
 		}
 		s.rxPending[seq] = raw // freshly decoded, never reused by the reader
 		s.rxPendingBytes = n
+		s.recordRxPeak()
 		s.rxOooCount++
 		if s.gapSince.IsZero() {
 			s.gapSince = time.Now()
 		}
 		return nil
 	}
+	pendingBefore := len(s.rxPending)
 	for {
-		if seq < s.rxAck {
+		if seq < s.rxQueued {
 			s.rxDupCount++
 		}
-		if skip := s.rxAck - seq; skip < uint64(len(raw)) {
-			if err := s.writeAllTCP(raw[skip:]); err != nil {
-				return err
+		if skip := s.rxQueued - seq; skip < uint64(len(raw)) {
+			// Copy small suffixes so a replay cannot pin its full decoded buffer.
+			suffix := raw[skip:]
+			if len(suffix) < len(raw)/2 {
+				suffix = append([]byte(nil), suffix...)
 			}
-			s.rxAck = seq + uint64(len(raw))
-			if s.ackDue.IsZero() {
-				s.ackDue = time.Now().Add(150 * time.Millisecond)
+			if err := s.queueTCP(suffix); err != nil {
+				return err
 			}
 		}
 		// Any overlapping chunk is safe: its delivered prefix is trimmed.
 		raw = nil
 		for offset, chunk := range s.rxPending {
-			if offset <= s.rxAck {
+			if offset <= s.rxQueued {
 				seq, raw = offset, chunk
 				delete(s.rxPending, offset)
 				s.rxPendingBytes -= len(chunk)
@@ -96,6 +102,9 @@ func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
 		if raw == nil {
 			break
 		}
+	}
+	if len(s.rxPending) < pendingBefore {
+		s.urgentAckAt = s.rxQueued
 	}
 	s.gapReplayed = false
 	if s.nextRotate.IsZero() && s.refused == nil && !s.legacy {
@@ -108,17 +117,90 @@ func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
 	return nil
 }
 
-func (s *wsSession) writeAllTCP(data []byte) error {
-	_ = s.tcpConn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+func (s *wsSession) recordRxPeak() {
+	s.rxPeak = max(s.rxPeak, s.rxQueued-s.rxAck+uint64(s.rxPendingBytes))
+}
+
+func (s *wsSession) queueTCP(data []byte) error {
+	// Normal YC flow control is the sender's bounded unacknowledged window.
+	// Fail closed if a peer ignores the window instead of blocking controls
+	// behind an unbounded number of inbound data messages.
+	if s.rxQueued-s.rxAck+uint64(s.rxPendingBytes+len(data)) > defaultRxLimit || len(s.rxReady) >= 4096 {
+		return errors.New("WS local TCP receive queue exceeded")
+	}
+	s.rxQueued += uint64(len(data))
+	// An overlap may leave only a tiny suffix of a large allocation.
+	if cap(data) > 2*len(data) {
+		data = append([]byte(nil), data...)
+	}
+	s.rxReady = append(s.rxReady, data)
+	s.recordRxPeak()
+	return nil
+}
+
+type localWrite struct {
+	n   int
+	err error
+}
+
+func (s *wsSession) tcpWriter() {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case data := <-s.tcpOut:
+			n, err := writeLocalTCP(s.tcpConn, data)
+			select {
+			case s.tcpWritten <- localWrite{n, err}:
+			case <-s.ctx.Done():
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}
+}
+
+func writeLocalTCP(conn net.Conn, data []byte) (int, error) {
+	if err := conn.SetWriteDeadline(time.Now().Add(15 * time.Second)); err != nil {
+		return 0, err
+	}
+	total := 0
 	for len(data) > 0 {
-		n, err := s.tcpConn.Write(data)
+		n, err := conn.Write(data)
+		total += n
 		if err != nil {
-			return errors.New("WS local TCP write failed")
+			return total, err
 		}
 		if n == 0 {
-			return io.ErrShortWrite
+			return total, io.ErrShortWrite
 		}
 		data = data[n:]
+	}
+	return total, nil
+}
+
+func (s *wsSession) finishTCPWrite(result localWrite, now time.Time) error {
+	s.tcpWriting = false
+	if s.rotateOnProgress {
+		s.nextRotate = now
+		s.rotateOnProgress = false
+	}
+	s.rxAck += uint64(result.n)
+	if result.err != nil {
+		return fmt.Errorf("WS local TCP write failed: %w", result.err)
+	}
+	if s.raw || s.rxAck <= s.sentAck {
+		return nil
+	}
+	timing := s.shim.cfg.timings()
+	threshold := timing.ackThreshold > 0 && s.rxAck-s.sentAck >= timing.ackThreshold
+	gapClosed := s.urgentAckAt != 0 && s.rxAck >= s.urgentAckAt
+	if threshold || gapClosed {
+		s.ackDue = now
+	} else if s.ackDue.IsZero() {
+		s.ackDue = now.Add(timing.ackDelay)
 	}
 	return nil
 }
@@ -170,6 +252,7 @@ func (s *wsSession) nextData() outbound {
 // One credit authorizes at most one bounded read. A full TX window stops
 // loopback reads, not the WebSocket reader, ACK timer or keepalive.
 func (s *wsSession) txLoop() {
+	var lastRead time.Time
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -178,8 +261,11 @@ func (s *wsSession) txLoop() {
 			buf := make([]byte, size)
 			_ = s.tcpConn.SetReadDeadline(time.Time{})
 			n, err := s.tcpConn.Read(buf)
-			if !s.raw && err == nil && n < size {
-				_ = s.tcpConn.SetReadDeadline(time.Now().Add(DefaultCoalesceWindow))
+			now := time.Now()
+			window := s.shim.cfg.timings().coalesce
+			// Send the first bytes of a burst immediately, then batch tight writes.
+			if !s.raw && err == nil && n < size && now.Sub(lastRead) <= 2*window {
+				_ = s.tcpConn.SetReadDeadline(now.Add(window))
 				for n < size {
 					var m int
 					m, err = s.tcpConn.Read(buf[n:])
@@ -192,6 +278,7 @@ func (s *wsSession) txLoop() {
 					}
 				}
 			}
+			lastRead = time.Now()
 			select {
 			case s.local <- localRead{buf[:n], err}:
 			case <-s.ctx.Done():

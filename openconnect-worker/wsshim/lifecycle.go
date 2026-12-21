@@ -18,6 +18,7 @@ type outbound struct {
 	Envelope
 	end    uint64
 	binary []byte
+	opcode byte
 }
 
 type event struct {
@@ -49,7 +50,14 @@ type wsSession struct {
 	out          chan outbound
 	local        chan localRead
 	credit       chan int
+	tcpOut       chan []byte
+	tcpWritten   chan localWrite
+	tcpWriting   bool
+	control      *outbound
+	nextWrite    time.Time
+	wakeWrite    time.Time
 
+	rotateOnProgress      bool
 	reading, writing, eof bool
 	ping, pong            bool
 	refused               error
@@ -65,6 +73,7 @@ type wsSession struct {
 func newWsSession(shim *Shim, conn net.Conn, sid string) *wsSession {
 	ctx, cancel := context.WithCancel(shim.ctx)
 	return &wsSession{shim: shim, tcpConn: conn, sid: sid, ctx: ctx, cancel: cancel, raw: shim.cfg.Mode == ModeRawWS,
+		tcpOut: make(chan []byte, 1), tcpWritten: make(chan localWrite, 1),
 		byteStream: byteStream{rxPending: make(map[uint64][]byte)}, events: make(chan event), local: make(chan localRead), credit: make(chan int, 1)}
 }
 
@@ -122,12 +131,8 @@ func (s *wsSession) dialAddress(ctx context.Context, resume bool, ip string) (*w
 	if err != nil {
 		return nil, err
 	}
-	gap := DefaultMinWriteGap
-	if s.raw {
-		gap = 0
-	}
 	return dialWS(ctx, DialOptions{TargetURL: s.shim.baseURL, RawURL: BuildConnectURL(s.shim.baseURL, s.sid, token, resume, s.rxAck),
-		ResolvedIP: ip, ProtectFn: cfg.ProtectFn, TLSConfig: cfg.TLSConfig, InsecureSkipVerify: cfg.InsecureSkipVerify, MinWriteGap: gap})
+		ResolvedIP: ip, ProtectFn: cfg.ProtectFn, TLSConfig: cfg.TLSConfig, InsecureSkipVerify: cfg.InsecureSkipVerify})
 }
 
 func (s *wsSession) install(c *wsConn) {
@@ -137,6 +142,7 @@ func (s *wsSession) install(c *wsConn) {
 	s.gen++
 	s.lastAttach = time.Now()
 	s.rotateBackoff = 0
+	s.rotateOnProgress = false
 	s.refused = nil
 	gen := s.gen
 	ctx, cancel := context.WithCancel(s.ctx)
@@ -147,7 +153,12 @@ func (s *wsSession) install(c *wsConn) {
 			_ = c.Close()
 		}
 	}
+	s.control = nil
 	s.out = make(chan outbound, 1)
+	s.nextWrite, s.wakeWrite = time.Time{}, time.Time{}
+	if !s.raw && s.rxAck > s.sentAck {
+		s.ackDue = time.Now()
+	}
 	s.writing = false
 	s.ping, s.pong = false, false
 	s.nextPing = time.Now().Add(s.shim.cfg.PingInterval)
@@ -165,7 +176,7 @@ func (s *wsSession) install(c *wsConn) {
 	go func() {
 		defer s.wg.Done()
 		for ctx.Err() == nil {
-			op, b, err := c.ReadMessage(max(90*time.Second, 3*s.shim.cfg.PingInterval))
+			op, b, err := c.ReadMessage(max(90*time.Second, 3*s.shim.cfg.PingInterval), func(payload []byte) bool { return post(event{op: opPing, data: payload}) })
 			if !post(event{op: op, data: b, err: err}) || err != nil {
 				return
 			}
@@ -180,6 +191,8 @@ func (s *wsSession) install(c *wsConn) {
 			case msg := <-out:
 				var err error
 				switch {
+				case msg.opcode != 0:
+					err = c.WriteFrame(msg.opcode, msg.binary)
 				case s.raw && msg.Type == "data":
 					err = c.WriteBinary(msg.binary)
 				case s.raw && msg.Type == "ping":
@@ -220,9 +233,17 @@ func (s *wsSession) run() {
 	if err == nil {
 		s.install(c)
 		s.shim.log("INFO", fmt.Sprintf("WS shim session established (HTTP 101, %s, mode=%s)", c.tlsVersion, s.shim.cfg.Mode))
-		s.wg.Add(1)
+		s.wg.Add(2)
+		go func() { defer s.wg.Done(); s.tcpWriter() }()
 		go func() { defer s.wg.Done(); s.txLoop() }()
 		err = s.lifecycleLoop()
+		// A close can immediately follow the final response. Deliver its
+		// contiguous prefix before closing TCP, unless Stop cancels the session.
+		if s.ctx.Err() == nil && s.tcpWriting {
+			if drainErr := s.drainTCP(); drainErr != nil {
+				err = drainErr
+			}
+		}
 	}
 	if s.ctx.Err() != nil {
 		return
@@ -237,6 +258,32 @@ func (s *wsSession) run() {
 	}
 }
 
+// Only the owner dispatches; the single credit covers the channel slot
+// and the active write. Completions belong to TCP, never to a WS generation.
+func (s *wsSession) dispatchTCP() {
+	if !s.tcpWriting && len(s.rxReady) != 0 {
+		s.tcpWriting = true
+		s.tcpOut <- s.rxReady[0]
+		s.rxReady[0] = nil
+		s.rxReady = s.rxReady[1:]
+	}
+}
+
+func (s *wsSession) drainTCP() error {
+	for s.tcpWriting {
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case result := <-s.tcpWritten:
+			if err := s.finishTCPWrite(result, time.Now()); err != nil {
+				return err
+			}
+			s.dispatchTCP()
+		}
+	}
+	return nil
+}
+
 // lifecycleLoop is the sole owner of generation changes, offsets and timers.
 // The socket writer can block without preventing inbound ACK processing.
 func (s *wsSession) lifecycleLoop() error {
@@ -244,6 +291,17 @@ func (s *wsSession) lifecycleLoop() error {
 	timer := time.NewTimer(time.Minute)
 	defer timer.Stop()
 	for s.ctx.Err() == nil {
+		s.dispatchTCP()
+		// Prefer an already completed local write before taking a new CONNECT
+		// snapshot or producing a control reply.
+		select {
+		case result := <-s.tcpWritten:
+			if err := s.finishTCPWrite(result, time.Now()); err != nil {
+				return err
+			}
+			continue
+		default:
+		}
 		now := time.Now()
 		if err := s.onTime(now); err != nil {
 			return err
@@ -251,19 +309,30 @@ func (s *wsSession) lifecycleLoop() error {
 		s.schedule(now)
 		due := s.nextReport
 		ackDue := s.ackDue
-		if s.writing {
+		if s.writing || !s.wakeWrite.IsZero() {
 			ackDue = time.Time{}
 		}
-		for _, t := range []time.Time{s.nextRotate, s.nextPing, ackDue, s.gapDeadline(), s.proofDue, s.progressDue, s.recoverUntil} {
+		for _, t := range []time.Time{s.nextRotate, s.nextPing, ackDue, s.wakeWrite, s.gapDeadline(), s.proofDue, s.progressDue, s.recoverUntil} {
 			if !t.IsZero() && t.Before(due) {
 				due = t
 			}
 		}
 		timer.Reset(time.Until(due))
+		events := s.events
+		// A conforming YC sender stops at 384 KiB without credit. Beyond
+		// that (or on raw WS), reserve space for one full frame and let
+		// the socket apply backpressure. TCP completions use their own channel.
+		if s.rxQueued-s.rxAck > defaultRxLimit-MaxWSMessageSize || len(s.rxReady) >= 4096 {
+			events = nil
+		}
 		select {
 		case <-s.ctx.Done():
 			return s.ctx.Err()
 		case <-timer.C:
+		case result := <-s.tcpWritten:
+			if err := s.finishTCPWrite(result, time.Now()); err != nil {
+				return err
+			}
 		case r := <-s.local:
 			s.reading = false
 			if r.err != nil && !errors.Is(r.err, io.EOF) {
@@ -273,7 +342,7 @@ func (s *wsSession) lifecycleLoop() error {
 			if err := s.enqueue(r.data); err != nil {
 				return err
 			}
-		case e := <-s.events:
+		case e := <-events:
 			if err := s.apply(e); err != nil {
 				return err
 			}
@@ -351,6 +420,11 @@ func (s *wsSession) onTime(now time.Time) error {
 }
 
 func (s *wsSession) replace(soft bool) error {
+	if soft && s.rxAck == 0 && s.tcpWriting && !s.raw {
+		s.rotateOnProgress = true
+		s.nextRotate = time.Time{}
+		return nil
+	}
 	if s.gapReplayed {
 		if !soft {
 			return errors.New("WS disconnected without RX replay progress")
@@ -380,6 +454,19 @@ func (s *wsSession) replace(soft bool) error {
 	defer cancel()
 	if !soft {
 		s.detach()
+		// A zero CONNECT offset can create a different upstream. Wait for
+		// the first local write only when the old transport is already gone.
+		if s.rxAck == 0 && s.tcpWriting && !s.raw {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case result := <-s.tcpWritten:
+				if err := s.finishTCPWrite(result, time.Now()); err != nil {
+					return err
+				}
+				s.dispatchTCP()
+			}
+		}
 	}
 	for backoff := 500 * time.Millisecond; ctx.Err() == nil; backoff = min(2*backoff, 4*time.Second) {
 		c, err := s.dial(ctx, true)
@@ -456,6 +543,18 @@ func (s *wsSession) schedule(now time.Time) {
 	if s.writing {
 		return
 	}
+	s.wakeWrite = time.Time{}
+	if s.control != nil {
+		s.writing = true
+		s.out <- *s.control
+		s.control = nil
+		return
+	}
+	canSendData := s.cursor < s.txSeq && s.proofDue.IsZero()
+	if now.Before(s.nextWrite) && (s.pong || s.ping || canSendData || expired(s.ackDue, now) || s.eof) {
+		s.wakeWrite = s.nextWrite
+		return
+	}
 	var msg outbound
 	switch {
 	case s.pong:
@@ -464,7 +563,7 @@ func (s *wsSession) schedule(now time.Time) {
 	case s.ping:
 		msg.Type = "ping"
 		s.ping = false
-	case s.proofDue.IsZero() && s.cursor < s.txSeq:
+	case canSendData:
 		msg = s.nextData()
 	case !s.raw && expired(s.ackDue, now) && s.rxAck > s.sentAck:
 		msg.Type = "ack"
@@ -487,12 +586,34 @@ func (s *wsSession) apply(e event) error {
 	if e.gen != s.gen {
 		return nil
 	}
+	if e.op == opPing {
+		// RFC 6455 permits replying to just the most recent outstanding Ping.
+		s.control = &outbound{opcode: opPong, binary: e.data}
+		return nil
+	}
 	if e.err != nil {
+		var closeErr *CloseError
+		if errors.As(e.err, &closeErr) {
+			s.control = &outbound{opcode: opClose, binary: []byte{byte(closeErr.Code >> 8), byte(closeErr.Code)}}
+			return nil
+		}
 		return s.replace(false)
 	}
 	if msg := e.written; msg != nil {
 		s.writing = false
+		if msg.opcode == opClose {
+			return s.replace(false)
+		}
+		if msg.opcode == opPong {
+			return nil
+		}
+		if !s.raw {
+			s.nextWrite = time.Now().Add(s.shim.cfg.timings().writeGap)
+		}
 		s.sentAck = max(s.sentAck, msg.Ack)
+		if s.sentAck >= s.urgentAckAt {
+			s.urgentAckAt = 0
+		}
 		if s.sentAck >= s.rxAck {
 			s.ackDue = time.Time{}
 		}
@@ -509,7 +630,7 @@ func (s *wsSession) apply(e event) error {
 	}
 	if s.raw && e.op == opBinary {
 		s.lastData = time.Now()
-		return s.writeAllTCP(e.data)
+		return s.queueTCP(e.data)
 	}
 	if e.op != opText {
 		return nil

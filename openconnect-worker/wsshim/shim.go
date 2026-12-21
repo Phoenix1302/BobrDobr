@@ -27,6 +27,9 @@ const (
 	DefaultMaxRxReorderChunks = 128
 	DefaultMaxRxReorderBytes  = 512 * 1024
 	DefaultMaxRxLookahead     = 512 * 1024
+	defaultRxLimit            = DefaultMaxRxReorderBytes // exceeds the bridge's 384 KiB unacknowledged window
+	defaultAckDelay           = 50 * time.Millisecond
+	defaultAckThreshold       = 64 * 1024
 )
 
 type Envelope struct {
@@ -54,6 +57,19 @@ type Config struct {
 	LogFn                       func(level string, msg string)
 	gapTimeout, progressTimeout time.Duration
 	txLimit                     int
+	timing                      *transportTiming // local comparison tests; nil selects shipped defaults
+}
+
+type transportTiming struct {
+	coalesce, writeGap, ackDelay time.Duration
+	ackThreshold                 uint64
+}
+
+func (c Config) timings() transportTiming {
+	if c.timing != nil {
+		return *c.timing
+	}
+	return transportTiming{DefaultCoalesceWindow, DefaultMinWriteGap, defaultAckDelay, defaultAckThreshold}
 }
 
 // Shim hosts the loopback listener shared by authentication and CSTP.

@@ -17,7 +17,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 )
@@ -86,17 +85,13 @@ type DialOptions struct {
 	InsecureSkipVerify bool
 	TLSConfig          *tls.Config
 	HandshakeTimeout   time.Duration
-	MinWriteGap        time.Duration
 }
 
 type wsConn struct {
-	conn        net.Conn
-	br          *bufio.Reader
-	wmu         sync.Mutex
-	minWriteGap time.Duration
-	lastWriteAt time.Time
-	tlsVersion  string
-	alpn        string
+	conn       net.Conn
+	br         *bufio.Reader
+	tlsVersion string
+	alpn       string
 }
 
 func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
@@ -262,7 +257,7 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 	}
 
 	_ = transport.SetDeadline(time.Time{})
-	return &wsConn{conn: transport, br: br, minWriteGap: opts.MinWriteGap, tlsVersion: tlsVer, alpn: alpnProto}, nil
+	return &wsConn{conn: transport, br: br, tlsVersion: tlsVer, alpn: alpnProto}, nil
 }
 
 func computeAcceptKey(clientKey string) string {
@@ -272,11 +267,8 @@ func computeAcceptKey(clientKey string) string {
 	return base64.StdEncoding.EncodeToString(h.Sum(nil))
 }
 
-// WriteFrame writes a masked RFC 6455 frame atomically in a single socket write.
+// WriteFrame is called only by the session's WebSocket writer.
 func (c *wsConn) WriteFrame(opcode byte, payload []byte) error {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-
 	n := len(payload)
 	headerLen := 2
 	switch {
@@ -316,20 +308,14 @@ func (c *wsConn) WriteFrame(opcode byte, payload []byte) error {
 		frame[off+i] = payload[i] ^ mask[i&3]
 	}
 
-	if c.minWriteGap > 0 && opcode != opClose && !c.lastWriteAt.IsZero() {
-		if elapsed := time.Since(c.lastWriteAt); elapsed < c.minWriteGap {
-			time.Sleep(c.minWriteGap - elapsed)
-		}
-	}
-
 	writeTimeout := 15 * time.Second
 	if opcode == opClose {
 		writeTimeout = 500 * time.Millisecond
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(writeTimeout))
-	_, err := c.conn.Write(frame)
-	if err == nil && opcode != opClose {
-		c.lastWriteAt = time.Now()
+	nwritten, err := c.conn.Write(frame)
+	if err == nil && nwritten != len(frame) {
+		return io.ErrShortWrite
 	}
 	return err
 }
@@ -363,8 +349,8 @@ func (c *wsConn) WriteClose(code uint16) error {
 }
 
 // ReadMessage reads a complete WebSocket data message, reassembling RFC 6455 fragments
-// (FIN=0 + opcode 0x0 continuations) and transparently handling interleaved PING/PONG/CLOSE.
-func (c *wsConn) ReadMessage(readTimeout time.Duration) (byte, []byte, error) {
+// (FIN=0 + opcode 0x0 continuations). Control replies are scheduled by the owner.
+func (c *wsConn) ReadMessage(readTimeout time.Duration, ping func([]byte) bool) (byte, []byte, error) {
 	var (
 		inFrag     bool
 		fragOpcode byte
@@ -428,8 +414,8 @@ func (c *wsConn) ReadMessage(readTimeout time.Duration) (byte, []byte, error) {
 			}
 			switch opcode {
 			case opPing:
-				if err := c.WritePong(ctrl); err != nil {
-					return 0, nil, err
+				if !ping(ctrl) {
+					return 0, nil, context.Canceled
 				}
 			case opPong:
 				// Keepalive acknowledged.
@@ -438,7 +424,6 @@ func (c *wsConn) ReadMessage(readTimeout time.Duration) (byte, []byte, error) {
 				if len(ctrl) >= 2 {
 					code = binary.BigEndian.Uint16(ctrl[:2])
 				}
-				_ = c.WriteClose(code)
 				return 0, nil, &CloseError{Code: code}
 			default:
 				return 0, nil, fmt.Errorf("unsupported ws control opcode: 0x%x", opcode)
