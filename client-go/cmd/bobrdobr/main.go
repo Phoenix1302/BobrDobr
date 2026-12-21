@@ -201,7 +201,7 @@ func main() {
 
 	// 0. Initialize robust persistent file logging with automatic rotation and safe stdout fallback
 	appDir := getAppDataDir()
-	logWriter, err := logger.Setup(appDir, "1.4.2")
+	logWriter, err := logger.Setup(appDir, "1.4.3")
 	if err == nil {
 		defer logWriter.Close()
 	}
@@ -280,7 +280,7 @@ func main() {
 		log.Printf("[ВНИМАНИЕ] Не удалось автоматически повысить привилегии: продолжение работы")
 	}
 
-	log.Println("[БОБР] Запуск БобрДобр VPN v1.4.2 (Go Native Engine)...")
+	log.Println("[БОБР] Запуск БобрДобр VPN v1.4.3 (Go Native Engine)...")
 
 	// 2. Initialize encrypted configuration store
 	store, err := config.NewStore(configPath)
@@ -2205,7 +2205,7 @@ func main() {
 		}
 	})
 
-	currentAppVersion := "1.4.2"
+	currentAppVersion := "1.4.3"
 
 	ui.On("checkUpdate", func(payload json.RawMessage) {
 		ui.Log("Проверка обновлений на сервере...", "БОБР")

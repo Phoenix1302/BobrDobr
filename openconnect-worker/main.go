@@ -313,12 +313,17 @@ func main() {
 		activeShim = shim
 		shimMu.Unlock()
 		auth.Prof.DialAddr = shim.Addr()
+		shim.BeginStartupTrace()
+		auth.Prof.StartupEvent = shim.MarkStartup
 		base.Info("[WSSHIM] Local backup bridge active at", shim.Addr(), "for", wsshim.RedactURL(normURL))
 	}
 
 	// Step 1: AnyConnect XML Authentication Handshake
 	failStartup := func(err error) {
 		s := activeShim
+		if s != nil {
+			s.EndStartupTrace()
+		}
 		stopShim()
 		if s != nil && s.LastStats() != "" {
 			base.Warn("[WSSHIM] Final startup stream counters:", s.LastStats())
@@ -336,6 +341,10 @@ func main() {
 
 	if err := auth.PasswordAuth(); err != nil {
 		failStartup(err)
+	}
+	if activeShim != nil {
+		activeShim.EndStartupTrace()
+		auth.Prof.StartupEvent = nil
 	}
 	base.Info("Authentication successful, session token acquired")
 

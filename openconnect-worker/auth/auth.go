@@ -32,11 +32,12 @@ var (
 
 // Profile 模板变量字段必须导出，虽然全局，但每次连接都被重置
 type Profile struct {
-	Host      string `json:"host"`
-	Username  string `json:"username"`
-	Password  string `json:"password"`
-	Group     string `json:"group"`
-	SecretKey string `json:"secret"`
+	StartupEvent func(string) `json:"-"`
+	Host         string       `json:"host"`
+	Username     string       `json:"username"`
+	Password     string       `json:"password"`
+	Group        string       `json:"group"`
+	SecretKey    string       `json:"secret"`
 
 	Initialized bool
 	AppVersion  string // for report to server in xml
@@ -104,12 +105,13 @@ func InitAuth(ctx context.Context) error {
 	if Prof.DialAddr != "" {
 		base.Info("Connecting via backup channel:", Prof.DialAddr, "(SNI:", Prof.Host, ")")
 	}
+	tlsStart := time.Now()
 	Conn, err = Prof.DialTLS(ctx, base.Cfg.InsecureSkipVerify)
 	if err != nil {
 		return fmt.Errorf("failed to connect: %w", err)
 	}
 	if Prof.DialAddr != "" {
-		base.Info("Connected to HTTPS via backup channel (uTLS Chrome Fingerprint, ALPN: http/1.1)")
+		base.Info(fmt.Sprintf("Connected to HTTPS via backup channel (uTLS Chrome Fingerprint, ALPN: http/1.1, dial_tls_ms=%d)", time.Since(tlsStart).Milliseconds()))
 	} else {
 		base.Info("Connected to HTTPS on", Prof.HostWithPort, "(uTLS Chrome Fingerprint, ALPN: http/1.1)")
 	}
@@ -200,12 +202,23 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 		req.Header[k] = []string{v}
 	}
 
+	trace := Prof.StartupEvent
+	if trace != nil {
+		if typ == tplInit {
+			trace("init_post")
+		} else {
+			trace("reply_post")
+		}
+	}
 	err = req.Write(Conn)
 	if err != nil {
 		Conn.Close()
 		return err
 	}
 
+	if trace != nil {
+		trace("written")
+	}
 	var resp *http.Response
 	resp, err = http.ReadResponse(BufR, req)
 	if err != nil {
@@ -213,10 +226,16 @@ func tplPost(typ int, path string, dtd *proto.DTD) error {
 		return err
 	}
 	defer resp.Body.Close()
+	if trace != nil {
+		trace("headers")
+	}
 	base.Info("Got HTTP response:", resp.StatusCode)
 
 	const maxAuthResponse = 2 << 20
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxAuthResponse+1))
+	if trace != nil && err == nil {
+		trace("body")
+	}
 	if len(body) > maxAuthResponse {
 		Conn.Close()
 		return errors.New("authentication response too large")

@@ -86,6 +86,7 @@ type Shim struct {
 	terminal                        map[string]bool
 	wg                              sync.WaitGroup
 	lastErr, closeReason, lastStats atomic.Value
+	startupTrace                    atomic.Pointer[startupTrace]
 }
 
 func Start(parentCtx context.Context, cfg Config) (*Shim, error) {

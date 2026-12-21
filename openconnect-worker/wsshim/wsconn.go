@@ -87,6 +87,8 @@ type DialOptions struct {
 	HandshakeTimeout   time.Duration
 }
 
+var errUpgradeRead = errors.New("ws upgrade read failed")
+
 type wsConn struct {
 	conn       net.Conn
 	br         *bufio.Reader
@@ -237,7 +239,7 @@ func dialWS(ctx context.Context, opts DialOptions) (*wsConn, error) {
 	resp, err := http.ReadResponse(br, dummyReq)
 	if err != nil {
 		_ = transport.Close()
-		return nil, errors.New("ws upgrade read failed")
+		return nil, errUpgradeRead
 	}
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		failure := upgradeError(resp.StatusCode, resp.Body)

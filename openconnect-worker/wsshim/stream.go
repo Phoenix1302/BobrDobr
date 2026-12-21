@@ -68,17 +68,9 @@ func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
 		if seq-s.rxQueued > DefaultMaxRxLookahead {
 			return errors.New("WS RX gap exceeded lookahead")
 		}
-		prev := s.rxPending[seq]
-		if len(prev) >= len(raw) {
-			s.rxDupCount++
-			return nil
+		if err := s.storeRange(seq, raw); err != nil {
+			return err
 		}
-		n := s.rxPendingBytes + len(raw) - len(prev)
-		if uint64(n)+s.rxQueued-s.rxAck > defaultRxLimit || prev == nil && len(s.rxPending) >= DefaultMaxRxReorderChunks {
-			return errors.New("WS RX reorder buffer overflow")
-		}
-		s.rxPending[seq] = raw // freshly decoded, never reused by the reader
-		s.rxPendingBytes = n
 		s.recordRxPeak()
 		s.rxOooCount++
 		if s.gapSince.IsZero() {
@@ -96,6 +88,22 @@ func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
 			suffix := raw[skip:]
 			if len(suffix) < len(raw)/2 {
 				suffix = append([]byte(nil), suffix...)
+			}
+			// Remove already charged overlap before testing the queue limit.
+			// Otherwise a contiguous replay that covers pending bytes is counted twice.
+			through := s.rxQueued + uint64(len(suffix))
+			if uint64(s.rxPendingBytes+len(suffix))+s.rxQueued-s.rxAck > defaultRxLimit {
+				for offset, part := range s.rxPending {
+					if offset >= through {
+						continue
+					}
+					delete(s.rxPending, offset)
+					covered := min(through-offset, uint64(len(part)))
+					s.rxPendingBytes -= int(covered)
+					if covered < uint64(len(part)) {
+						s.rxPending[through] = append([]byte(nil), part[covered:]...)
+					}
+				}
 			}
 			if err := s.queueTCP(suffix); err != nil {
 				return err
@@ -120,13 +128,16 @@ func (s *wsSession) handleRxData(seq uint64, raw []byte) error {
 		// fallback deadline and the retry budget, even across short replies.
 		return nil
 	}
+	if pendingBefore != 0 && s.sr.attempts > 0 {
+		s.stats.repairs++
+	}
 	s.sr.attempts = 0
 	s.sr.retryAt = time.Time{}
 	if pendingBefore != 0 {
 		s.urgentAckAt = s.rxQueued
 	}
 	s.gapReplayed = false
-	if s.nextRotate.IsZero() && s.refused == nil && !s.legacy {
+	if s.rotation == nil && s.nextRotate.IsZero() && s.refused == nil && !s.legacy {
 		s.nextRotate = time.Now().Add(s.shim.cfg.RotateAfter)
 	}
 	s.gapSince = time.Time{}
@@ -206,6 +217,12 @@ func (s *wsSession) finishTCPWrite(result localWrite, now time.Time) error {
 		s.nextRotate = now
 		s.rotateOnProgress = false
 	}
+	if result.n > 0 && result.err == nil {
+		s.shim.MarkStartup("tcp")
+		if s.rxAck == 0 {
+			s.logFirstDelivery(now)
+		}
+	}
 	s.rxAck += uint64(result.n)
 	if result.err != nil {
 		return fmt.Errorf("WS local TCP write failed: %w", result.err)
@@ -272,12 +289,17 @@ func (s *wsSession) nextData() outbound {
 // loopback reads, not the WebSocket reader, ACK timer or keepalive.
 func (s *wsSession) txLoop() {
 	var lastRead time.Time
+	// The next credit is issued only after enqueue copied the previous read.
+	var scratch []byte
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case size := <-s.credit:
-			buf := make([]byte, size)
+			if cap(scratch) < size {
+				scratch = make([]byte, size)
+			}
+			buf := scratch[:size]
 			_ = s.tcpConn.SetReadDeadline(time.Time{})
 			n, err := s.tcpConn.Read(buf)
 			now := time.Now()
@@ -308,4 +330,43 @@ func (s *wsSession) txLoop() {
 			}
 		}
 	}
+}
+
+// Pending ranges are disjoint. Merge before charging the bounded queue;
+// preserve previously buffered data where a retransmit overlaps it.
+func (s *wsSession) storeRange(seq uint64, data []byte) error {
+	start, end := seq, seq+uint64(len(data))
+	removed, count := 0, 0
+	for pos, part := range s.rxPending {
+		stop := pos + uint64(len(part))
+		if stop < start || pos > end {
+			continue
+		}
+		if pos <= seq && stop >= seq+uint64(len(data)) {
+			s.rxDupCount++
+			return nil
+		}
+		start = min(start, pos)
+		end = max(end, stop)
+		removed += len(part)
+		count++
+	}
+	total := s.rxPendingBytes - removed + int(end-start)
+	if uint64(total)+s.rxQueued-s.rxAck > defaultRxLimit || len(s.rxPending)-count >= DefaultMaxRxReorderChunks {
+		return errors.New("WS RX reorder buffer overflow")
+	}
+	if count > 0 {
+		merged := make([]byte, end-start)
+		copy(merged[seq-start:], data)
+		for pos, part := range s.rxPending {
+			if pos >= start && pos < end {
+				copy(merged[pos-start:], part)
+				delete(s.rxPending, pos)
+			}
+		}
+		data = merged
+	}
+	s.rxPending[start] = data
+	s.rxPendingBytes = total
+	return nil
 }

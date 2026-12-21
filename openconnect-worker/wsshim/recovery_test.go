@@ -809,3 +809,70 @@ func TestSlowProgressReconnect(t *testing.T) {
 		})
 	}
 }
+
+// Deliberately withhold the capability pong. A new session must forward
+// application data immediately and never confuse the probe with a data ACK.
+func TestStartupWithoutCapabilityPong(t *testing.T) {
+	for _, delayed := range []bool{false, true} {
+		t.Run(strconv.FormatBool(delayed), func(t *testing.T) {
+			const progress = 200 * time.Millisecond
+			timing := make(chan string, 2)
+			cfg := Config{progressTimeout: progress, LogFn: func(level, line string) {
+				if strings.HasPrefix(line, "Startup after HTTP 101:") {
+					select {
+					case timing <- line:
+					default:
+						t.Error("repeated startup diagnostic")
+					}
+				}
+			}}
+			g := startGateway(t, cfg, func(n int, w http.ResponseWriter, r *http.Request) {
+				c, rw, err := serverUpgrade(w, r)
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(2 * time.Second))
+				hello := receiveMessage(rw)
+				if hello.Type != "ping" || hello.SR != 1 {
+					t.Error("missing negotiation")
+					return
+				}
+				start := time.Now()
+				e := receiveMessage(rw)
+				if e.Type != "data" || e.Seq != 0 || e.Data != data(0, "initial").Data || time.Since(start) >= progress {
+					t.Error("startup data stalled")
+					return
+				}
+				if delayed {
+					if probe := receiveMessage(rw); probe.Type != "ping" || probe.SR != 0 {
+						t.Error("missing progress probe")
+						return
+					}
+				}
+				send(rw, Envelope{Type: "ack", Ack: 7})
+				send(rw, data(0, "one"))
+				send(rw, data(3, "two"))
+				for receive(rw).Type != "" {
+				}
+			})
+			if _, err := io.WriteString(g.local, "initial"); err != nil {
+				t.Fatal(err)
+			}
+			g.expect(t, "onetwo")
+			select {
+			case line := <-timing:
+				if !strings.Contains(line, "progress_probe="+strconv.FormatBool(delayed)) || strings.Contains(line, "=-1") {
+					t.Fatal("unexpected timing", line)
+				}
+				t.Log(line)
+			case <-time.After(time.Second):
+				t.Fatal("no startup diagnostics")
+			}
+			g.Close()
+			if len(timing) != 0 || g.connects.Load() != 1 {
+				t.Fatal("repeated startup")
+			}
+		})
+	}
+}

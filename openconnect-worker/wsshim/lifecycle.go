@@ -30,6 +30,9 @@ type nackRequest struct {
 }
 
 type outbound struct {
+	probe    bool
+	early    bool
+	started  time.Time
 	nack     *nackRequest
 	gapStart time.Time
 	Envelope
@@ -51,7 +54,38 @@ type localRead struct {
 	err  error
 }
 
+// Startup milestones use the same monotonic origin (the first HTTP 101).
+// Only the lifecycle owner updates them. A missing event is distinct from 0 ms.
+type startupTiming struct {
+	firstTX, firstACK, firstRX time.Time
+	progressProbe              bool
+}
+
+func (s *wsSession) logFirstDelivery(now time.Time) {
+	if s.gen != 1 || s.raw || s.shim.cfg.LogFn == nil {
+		return
+	}
+	elapsed := func(t time.Time) int64 {
+		if t.IsZero() {
+			return -1
+		}
+		return t.Sub(s.lastAttach).Milliseconds()
+	}
+	s.shim.log("INFO", fmt.Sprintf("Startup after HTTP 101: tx_ms=%d peer_ack_ms=%d rx_ms=%d tcp_ms=%d progress_probe=%t",
+		elapsed(s.startup.firstTX), elapsed(s.startup.firstACK), elapsed(s.startup.firstRX), elapsed(now), s.startup.progressProbe))
+}
+
 type wsSession struct {
+	bridgeRotate bool
+	earlyPending bool
+	writtenEnd   uint64 // current generation: completed writes, not merely dispatched bytes
+	probePending bool
+	earlySent    bool
+	earlyDue     time.Time
+	writes       chan event
+	rotation     <-chan rotationResult
+	stats        transportStats
+	startup      startupTiming
 	byteStream
 	sr           selectiveRecovery
 	shim         *Shim
@@ -92,7 +126,7 @@ func newWsSession(shim *Shim, conn net.Conn, sid string) *wsSession {
 	ctx, cancel := context.WithCancel(shim.ctx)
 	return &wsSession{shim: shim, tcpConn: conn, sid: sid, ctx: ctx, cancel: cancel, raw: shim.cfg.Mode == ModeRawWS,
 		tcpOut: make(chan []byte, 1), tcpWritten: make(chan localWrite, 1),
-		byteStream: byteStream{rxPending: make(map[uint64][]byte)}, events: make(chan event), local: make(chan localRead), credit: make(chan int, 1)}
+		byteStream: byteStream{rxPending: make(map[uint64][]byte)}, writes: make(chan event), events: make(chan event), local: make(chan localRead), credit: make(chan int, 1)}
 }
 
 var errRoute = errors.New("WS physical route changed")
@@ -115,7 +149,7 @@ func (s *wsSession) markTerminal() {
 	s.shim.mu.Unlock()
 }
 
-func (s *wsSession) dial(ctx context.Context, resume bool) (*wsConn, error) {
+func (s *wsSession) dial(ctx context.Context, resume bool, offset uint64) (*wsConn, error) {
 	ip, _ := s.shim.resolvedIP.Load().(string)
 	cfg := s.shim.cfg
 	addresses := append([]string{ip}, cfg.ExtraIPs...)
@@ -127,12 +161,11 @@ func (s *wsSession) dial(ctx context.Context, resume bool) (*wsConn, error) {
 		if cfg.CheckRoute != nil && cfg.CheckRoute(addr) != nil {
 			continue
 		}
-		c, err := s.dialAddress(ctx, resume, addr)
+		c, err := s.dialAddress(ctx, resume, addr, offset)
 		if err == nil {
 			return c, nil
 		}
-		var op *net.OpError
-		if !errors.As(err, &op) || op.Op != "dial" {
+		if !alternateAddress(err) {
 			return nil, err
 		}
 		lastErr = err
@@ -143,13 +176,13 @@ func (s *wsSession) dial(ctx context.Context, resume bool) (*wsConn, error) {
 	return nil, errRoute
 }
 
-func (s *wsSession) dialAddress(ctx context.Context, resume bool, ip string) (*wsConn, error) {
+func (s *wsSession) dialAddress(ctx context.Context, resume bool, ip string, offset uint64) (*wsConn, error) {
 	cfg := s.shim.cfg
 	token, err := GenerateToken(cfg.AuthSecret, s.sid, time.Now())
 	if err != nil {
 		return nil, err
 	}
-	return dialWS(ctx, DialOptions{TargetURL: s.shim.baseURL, RawURL: BuildConnectURL(s.shim.baseURL, s.sid, token, resume, s.rxAck),
+	return dialWS(ctx, DialOptions{TargetURL: s.shim.baseURL, RawURL: BuildConnectURL(s.shim.baseURL, s.sid, token, resume, offset),
 		ResolvedIP: ip, ProtectFn: cfg.ProtectFn, TLSConfig: cfg.TLSConfig, InsecureSkipVerify: cfg.InsecureSkipVerify})
 }
 
@@ -158,7 +191,13 @@ func (s *wsSession) install(c *wsConn) {
 		s.detach()
 	}
 	s.gen++
+	s.writtenEnd = s.peerAck
+	s.probePending = false
+	s.earlyDue = time.Time{}
+	s.stats.resetFlight()
+	s.earlyPending = false
 	s.lastAttach = time.Now()
+	s.shim.MarkStartup("ws101")
 	s.rotateBackoff = 0
 	s.rotateOnProgress = false
 	s.refused = nil
@@ -185,8 +224,12 @@ func (s *wsSession) install(c *wsConn) {
 	s.wg.Add(2)
 	post := func(e event) bool {
 		e.gen = gen
+		target := s.events
+		if e.written != nil {
+			target = s.writes
+		}
 		select {
-		case s.events <- e:
+		case target <- e:
 			return true
 		case <-ctx.Done():
 			return false
@@ -212,6 +255,7 @@ func (s *wsSession) install(c *wsConn) {
 				if ctx.Err() != nil {
 					return
 				}
+				msg.started = time.Now()
 				var err error
 				switch {
 				case msg.opcode != 0:
@@ -254,9 +298,9 @@ func (s *wsSession) run() {
 			s.detach()
 		}
 		s.wg.Wait()
-		s.shim.lastStats.Store(s.formatStats())
+		s.shim.lastStats.Store(s.formatStats() + s.stats.summary())
 	}()
-	c, err := s.dial(s.ctx, false)
+	c, err := s.dial(s.ctx, false, 0)
 	if err == nil {
 		s.install(c)
 		s.shim.log("INFO", fmt.Sprintf("WS shim session established (HTTP 101, %s, mode=%s)", c.tlsVersion, s.shim.cfg.Mode))
@@ -340,7 +384,7 @@ func (s *wsSession) lifecycleLoop() error {
 		if s.writing || !s.wakeWrite.IsZero() {
 			ackDue, nackDue = time.Time{}, time.Time{}
 		}
-		for _, t := range []time.Time{s.nextRotate, s.nextPing, ackDue, nackDue, s.wakeWrite, s.gapDeadline(), s.proofDue, s.progressDue, s.recoverUntil} {
+		for _, t := range []time.Time{s.nextRotate, s.nextPing, ackDue, nackDue, s.wakeWrite, s.gapDeadline(), s.earlyDue, s.proofDue, s.progressDue, s.recoverUntil} {
 			if !t.IsZero() && t.Before(due) {
 				due = t
 			}
@@ -368,6 +412,16 @@ func (s *wsSession) lifecycleLoop() error {
 			}
 			s.eof = r.err != nil
 			if err := s.enqueue(r.data); err != nil {
+				return err
+			}
+			s.stats.txPeak = max(s.stats.txPeak, len(s.pending))
+		case r := <-s.rotation:
+			s.rotation = nil
+			if err := s.completeRotation(r); err != nil {
+				return err
+			}
+		case e := <-s.writes:
+			if err := s.apply(e); err != nil {
 				return err
 			}
 		case e := <-events:
@@ -413,6 +467,26 @@ func (s *wsSession) onTime(now time.Time) error {
 		return errContinuity
 	}
 	if expired(s.recoverUntil, now) {
+		if s.rotation != nil {
+			// The attempt has its own deadline. Consume its outcome without
+			// discarding a still-live socket on a known HTTP refusal.
+			select {
+			case <-s.ctx.Done():
+				return s.ctx.Err()
+			case r := <-s.rotation:
+				s.rotation = nil
+				if r.err != nil && s.retainOnRefusal(r.err) {
+					s.recoverUntil = time.Time{}
+					s.rotateBackoff = 0
+					s.nextRotate = now.Add(s.shim.cfg.RotateAfter)
+					return nil
+				}
+				if r.err != nil {
+					return errContinuity
+				}
+				return s.completeRotation(r)
+			}
+		}
 		if s.reconnecting.Load() {
 			return errContinuity
 		}
@@ -429,10 +503,19 @@ func (s *wsSession) onTime(now time.Time) error {
 		}
 		return s.replace(false)
 	}
+	if expired(s.earlyDue, now) {
+		s.earlyDue = time.Time{}
+		if s.shim.startupTrace.Load() != nil && s.writtenEnd > s.peerAck && !s.earlySent && !s.probed && !s.probePending {
+			s.ping = true
+			s.earlyPending = true
+		}
+	}
 	if expired(s.progressDue, now) {
 		if !s.probed {
-			s.ping, s.probed = true, true
-			s.progressDue = now.Add(s.shim.cfg.progressTimeout)
+			s.ping, s.probePending = true, true
+			s.earlyPending = false
+			s.shim.MarkStartup("probe_due")
+			s.progressDue = time.Time{}
 		} else if !s.sawCumulative && s.sawLegacyReply && !s.writing && s.proofDue.IsZero() && !s.replayed {
 			// Live-only compatibility: release the written prefix only after
 			// disabling resume. Never treat those bytes as acknowledged.
@@ -455,7 +538,7 @@ func (s *wsSession) onTime(now time.Time) error {
 		s.nextPing = now.Add(s.shim.cfg.PingInterval)
 	}
 	if expired(s.nextReport, now) {
-		stats := s.formatStats()
+		stats := s.formatStats() + s.stats.summary()
 		s.shim.lastStats.Store(stats)
 		s.shim.log("INFO", stats)
 		s.nextReport = now.Add(time.Minute)
@@ -490,10 +573,35 @@ func (s *wsSession) replace(soft bool) error {
 		}
 		return errContinuity
 	}
-	s.reconnecting.Store(true)
+	if s.rotation != nil {
+		if soft {
+			s.nextRotate = time.Time{}
+			return nil
+		}
+		// Old socket failed while its successor was negotiating. Never issue
+		// concurrent CONNECTs for the same stream; consume this attempt first.
+		select {
+		case <-s.ctx.Done():
+			return s.ctx.Err()
+		case r := <-s.rotation:
+			s.rotation = nil
+			if r.err == nil {
+				return s.completeRotation(r)
+			}
+			if !retryDial(r.err) {
+				return r.err
+			}
+		}
+	}
 	if s.recoverUntil.IsZero() {
 		s.recoverUntil = time.Now().Add(s.shim.cfg.ReconnectGrace)
 	}
+	if soft && !s.raw && s.rxAck > 0 && !s.bridgeRotate {
+		s.startRotation()
+		return nil
+	}
+	s.reconnecting.Store(true)
+	started := time.Now()
 	ctx, cancel := context.WithDeadline(s.ctx, s.recoverUntil)
 	defer cancel()
 	if !soft {
@@ -513,40 +621,13 @@ func (s *wsSession) replace(soft bool) error {
 		}
 	}
 	for backoff := 500 * time.Millisecond; ctx.Err() == nil; backoff = min(2*backoff, 4*time.Second) {
-		c, err := s.dial(ctx, true)
+		c, err := s.dial(ctx, true, s.rxAck)
 		if err == nil {
-			s.install(c)
-			s.replayEnd = s.sentEnd
-			if !s.raw {
-				s.cursor = s.peerAck
-			}
-			if !s.raw && s.rxAck == 0 {
-				// A new upstream is legal at ack=0. Require evidence of bytes
-				// accepted on the old stream before sending ANY application data.
-				s.proofDue = time.Now().Add(s.shim.cfg.progressTimeout)
-				s.ping = true
-			}
-			if !s.gapSince.IsZero() && !s.gapReplayed {
-				s.gapReplayed = true
-				s.gapSince = time.Now()
-			}
-			s.progressDue = time.Time{}
-			s.shim.log("INFO", fmt.Sprintf("WS reattached gen=%d rx_ack=%d peer_ack=%d", s.gen, s.rxAck, s.peerAck))
+			s.reattach(c, started, s.recoveryReason(soft))
 			return nil
 		}
 		if soft {
-			var hs *HandshakeError
-			// Only a known rejection leaves the existing connection intact.
-			if errors.As(err, &hs) || terminal(err) {
-				if !retryDial(err) {
-					s.refused, s.refusedAt = err, s.rxAck
-					s.nextRotate = time.Time{}
-				} else {
-					s.rotateBackoff = min(4*time.Second, max(500*time.Millisecond, 2*s.rotateBackoff))
-					s.nextRotate = time.Now().Add(s.rotateBackoff)
-				}
-				s.reconnecting.Store(s.peerAck < s.replayEnd && !s.raw || !s.proofDue.IsZero())
-				s.shim.log("WARN", "WS rotation refused; retaining current generation: "+err.Error())
+			if s.retainOnRefusal(err) {
 				return nil
 			}
 			soft = false
@@ -569,7 +650,7 @@ func (s *wsSession) schedule(now time.Time) {
 		s.reconnecting.Store(false)
 		// A succession of upgrades followed immediately by EOF must share
 		// the same budget. A stable idle socket needs no traffic to qualify.
-		if s.rotateBackoff == 0 && now.Sub(s.lastAttach) >= min(time.Second, s.shim.cfg.ReconnectGrace/2) {
+		if s.rotation == nil && s.rotateBackoff == 0 && now.Sub(s.lastAttach) >= min(time.Second, s.shim.cfg.ReconnectGrace/2) {
 			s.recoverUntil = time.Time{}
 		}
 	}
@@ -581,11 +662,18 @@ func (s *wsSession) schedule(now time.Time) {
 		s.reading = true
 		s.credit <- min(limit, s.shim.cfg.txLimit-len(s.pending))
 	}
-	if !s.raw && !s.legacy && s.progressDue.IsZero() && s.sentEnd > s.peerAck {
+	if !s.raw && !s.legacy && s.progressDue.IsZero() && !s.probePending && s.writtenEnd > s.peerAck {
 		s.progressDue = now.Add(s.shim.cfg.progressTimeout)
+		if !s.earlySent && s.gen == 1 && s.shim.startupTrace.Load() != nil && s.shim.cfg.progressTimeout > time.Second {
+			s.earlyDue = now.Add(time.Second)
+		}
 	}
 	if s.writing {
 		return
+	}
+	if s.earlyPending && s.shim.startupTrace.Load() == nil {
+		s.earlyPending = false
+		s.ping = s.sr.probe
 	}
 	s.wakeWrite = time.Time{}
 	if s.control != nil {
@@ -607,6 +695,9 @@ func (s *wsSession) schedule(now time.Time) {
 		s.pong = false
 	case s.ping:
 		msg.Type = "ping"
+		msg.probe = s.probePending
+		msg.early = s.earlyPending
+		s.earlyPending = false
 		if s.sr.probe {
 			msg.SR = 1
 			s.sr.probe = false
@@ -662,6 +753,10 @@ func (s *wsSession) apply(e event) error {
 	}
 	if msg := e.written; msg != nil {
 		s.writing = false
+		now := time.Now()
+		if !msg.started.IsZero() {
+			s.stats.maxWrite = max(s.stats.maxWrite, now.Sub(msg.started))
+		}
 		if msg.opcode == opClose {
 			return s.replace(false)
 		}
@@ -673,6 +768,8 @@ func (s *wsSession) apply(e event) error {
 		}
 		if msg.nack != nil {
 			// An immediate reply can close this gap before the write event.
+			s.stats.nacks++
+			s.shim.MarkStartup("nack")
 			if msg.gapStart == s.gapSince {
 				s.sr.attempts++
 				if s.sr.attempts == 1 {
@@ -693,7 +790,35 @@ func (s *wsSession) apply(e event) error {
 		if msg.Type == "close" {
 			return io.EOF
 		}
-		if msg.Type == "data" {
+		switch msg.Type {
+		case "ping":
+			s.stats.lastPing = now
+			if msg.early {
+				s.earlySent = true
+				s.shim.MarkStartup("early_ping")
+				s.stats.earlyPings++
+			}
+			if msg.probe && s.probePending {
+				s.probePending = false
+				s.probed = true
+				s.stats.probes++
+				if s.gen == 1 && s.rxAck == 0 {
+					s.startup.progressProbe = true
+				}
+				s.progressDue = now.Add(s.shim.cfg.progressTimeout)
+			}
+			s.shim.MarkStartup("ping")
+		case "ack":
+			s.shim.MarkStartup("ack_out")
+		case "data":
+			s.writtenEnd = max(s.writtenEnd, msg.end)
+			if s.writtenEnd > s.peerAck && s.stats.waitSince.IsZero() {
+				s.stats.waitSince = now
+			}
+			s.shim.MarkStartup("ws_sent")
+			if s.gen == 1 && msg.Seq == 0 && s.startup.firstTX.IsZero() {
+				s.startup.firstTX = time.Now()
+			}
 			s.cursor = max(s.cursor, msg.end)
 			if s.raw || s.legacy {
 				s.pending = s.pending[msg.end-(s.txSeq-uint64(len(s.pending))):]
@@ -722,10 +847,28 @@ func (s *wsSession) apply(e event) error {
 	}
 	if env.Ack != nil && !s.raw {
 		if *env.Ack <= s.sentEnd && *env.Ack > 0 {
+			if s.gen == 1 && !s.sawCumulative {
+				s.startup.firstACK = time.Now()
+			}
 			s.sawCumulative = true
 		}
+		before := s.peerAck
 		s.acknowledge(*env.Ack)
-	} else if env.Type == "pong" && s.probed {
+		if s.peerAck > before {
+			s.stats.acknowledged(s.writtenEnd > s.peerAck)
+			if s.probePending || s.earlyPending {
+				s.ping = s.sr.probe
+			}
+			s.probePending = false
+			s.earlyPending = false
+			s.earlyDue = time.Time{}
+			if s.peerAck == s.sentEnd {
+				s.shim.MarkStartup("ack_all")
+			} else {
+				s.shim.MarkStartup("ack_part")
+			}
+		}
+	} else if env.Type == "pong" && (s.probed || s.probePending && !s.ping) {
 		s.sawLegacyReply = true
 	}
 	if !s.proofDue.IsZero() && env.Ack != nil && *env.Ack > 0 && *env.Ack >= s.peerAck && *env.Ack <= s.sentEnd {
@@ -742,11 +885,20 @@ func (s *wsSession) apply(e event) error {
 			return errors.New("WS invalid base64 payload")
 		}
 		s.lastData = time.Now()
+		if s.gen == 1 && len(b) > 0 && s.startup.firstRX.IsZero() {
+			s.startup.firstRX = s.lastData
+		}
+		s.shim.MarkStartup("ws_rx")
 		return s.handleRxData(env.Seq, b)
 	case "ping":
 		s.pong = true
 	case "pong":
+		s.shim.MarkStartup("pong")
 		s.lastPong = time.Now()
+		if !s.stats.lastPing.IsZero() {
+			s.stats.pongDelay = s.lastPong.Sub(s.stats.lastPing)
+			s.stats.lastPing = time.Time{}
+		}
 		if !s.raw && !s.sr.probe && env.SID == s.sid && string(env.Capability) == "1" {
 			s.sr.enabled = true
 		}
@@ -757,8 +909,19 @@ func (s *wsSession) apply(e event) error {
 		if s.rotateBackoff > 0 && time.Now().Before(s.nextRotate) {
 			return nil
 		}
-		return s.replace(true)
+		// The bridge may send close 1012 immediately after rotate. Do not
+		// continue reading that generation while accepting its replacement.
+		if s.rotation != nil {
+			return s.replace(false)
+		}
+		s.bridgeRotate = true
+		err := s.replace(true)
+		s.bridgeRotate = false
+		return err
 	case "close":
+		if env.Code == 1012 && s.rotation != nil {
+			return s.replace(false)
+		}
 		msg := fmt.Sprintf("WS bridge close code=%d", env.Code)
 		if env.Code == 1002 || env.Code == 1009 {
 			s.markTerminal()
@@ -773,4 +936,49 @@ func (s *wsSession) apply(e event) error {
 		return errors.New(msg)
 	}
 	return nil
+}
+
+func (s *wsSession) reattach(c *wsConn, started time.Time, reason string) {
+	s.install(c)
+	s.stats.reattaches++
+	// Rotation may have negotiated an older offset while the previous
+	// reader kept making progress. Advertise the committed prefix again.
+	if reason == "rotate" && !s.raw && s.rxAck > 0 {
+		s.sentAck = 0
+		s.ackDue = time.Now()
+	}
+	s.replayEnd = s.sentEnd
+	if !s.raw {
+		s.cursor = s.peerAck
+	}
+	if !s.raw && s.rxAck == 0 {
+		// A new upstream is legal at ack=0. Require evidence of bytes
+		// accepted on the old stream before sending ANY application data.
+		s.proofDue = time.Now().Add(s.shim.cfg.progressTimeout)
+		s.ping = true
+	}
+	if !s.gapSince.IsZero() && !s.gapReplayed {
+		s.gapReplayed = true
+		s.gapSince = time.Now()
+	}
+	s.progressDue = time.Time{}
+	s.shim.log("INFO", fmt.Sprintf("WS reattached gen=%d rx_ack=%d peer_ack=%d reason=%s elapsed_ms=%d", s.gen, s.rxAck, s.peerAck, reason, time.Since(started).Milliseconds()))
+}
+
+func (s *wsSession) retainOnRefusal(err error) bool {
+	var hs *HandshakeError
+	// Only a known rejection leaves the existing connection intact.
+	if errors.As(err, &hs) || terminal(err) {
+		if !retryDial(err) {
+			s.refused, s.refusedAt = err, s.rxAck
+			s.nextRotate = time.Time{}
+		} else {
+			s.rotateBackoff = min(4*time.Second, max(500*time.Millisecond, 2*s.rotateBackoff))
+			s.nextRotate = time.Now().Add(s.rotateBackoff)
+		}
+		s.reconnecting.Store(s.peerAck < s.replayEnd && !s.raw || !s.proofDue.IsZero())
+		s.shim.log("WARN", "WS rotation refused; retaining current generation: "+err.Error())
+		return true
+	}
+	return false
 }
