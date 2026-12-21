@@ -87,3 +87,20 @@ func TestSharedBypassLifecycle(t *testing.T) {
 		t.Fatal("deleted gateway still active")
 	}
 }
+
+func TestBannerPreservesAutomaticDetection(t *testing.T) {
+	st := DefaultSettings()
+	st.SetBannerBypass(true)
+	if !st.BypassEnabled() || st.BypassMode != BypassModeAuto {
+		t.Fatal("automatic preference lost")
+	}
+	st.SetBannerBypass(false)
+	if st.BypassEnabled() || st.BypassMode != BypassModeAuto {
+		t.Fatal("must recheck on automatic disable")
+	}
+	st.BypassMode = BypassModeOn
+	st.SetBannerBypass(false)
+	if st.BypassEnabled() || st.BypassMode != BypassModeOff {
+		t.Fatal("explicit mode did not turn off")
+	}
+}

@@ -41,3 +41,21 @@ func CollectLegacyBypass(profiles []Profile) (shared SubscriptionBypass, changed
 	}
 	return
 }
+
+// The banner changes the effective transport without losing the user's
+// automatic detection preference. Explicit On has no automatic fallback.
+func (s Settings) BypassEnabled() bool {
+	mode := NormalizeBypassMode(s.BypassMode)
+	return mode == BypassModeOn || (mode == BypassModeAuto && s.AutoBypassEnabled)
+}
+
+func (s *Settings) SetBannerBypass(enabled bool) {
+	if NormalizeBypassMode(s.BypassMode) == BypassModeAuto {
+		s.AutoBypassEnabled = enabled
+		return
+	}
+	s.AutoBypassEnabled = false
+	if !enabled {
+		s.BypassMode = BypassModeOff
+	}
+}

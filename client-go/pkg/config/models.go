@@ -20,22 +20,22 @@ const (
 
 // Profile represents a VPN connection profile.
 type Profile struct {
-	ID             string              `json:"id"`
-	Name           string              `json:"name"`
-	Protocol       string              `json:"protocol"` // "amneziawg" or "openconnect"
-	Server         string              `json:"server"`
-	Port           int                 `json:"port"`
-	Address        string              `json:"address,omitempty"`
-	RoutingMode    string              `json:"routing_mode,omitempty"` // "split" or "full"
-	Status         string              `json:"status,omitempty"`
-	CreatedAt      time.Time           `json:"created_at"`
-	SplitTunnel    bool                `json:"split_tunnel"`
-	BypassDomains  []string            `json:"bypass_domains,omitempty"`
-	RawConfig      string              `json:"raw_config,omitempty"`
-	AmneziaConfig  *AmneziaWGConfig    `json:"amnezia_config,omitempty"`
-	OpenConnect    *OpenConnectConfig  `json:"openconnect_config,omitempty"`
-	IsSubscription bool                `json:"is_subscription,omitempty"`
-	SubID          string              `json:"sub_id,omitempty"`
+	ID             string             `json:"id"`
+	Name           string             `json:"name"`
+	Protocol       string             `json:"protocol"` // "amneziawg" or "openconnect"
+	Server         string             `json:"server"`
+	Port           int                `json:"port"`
+	Address        string             `json:"address,omitempty"`
+	RoutingMode    string             `json:"routing_mode,omitempty"` // "split" or "full"
+	Status         string             `json:"status,omitempty"`
+	CreatedAt      time.Time          `json:"created_at"`
+	SplitTunnel    bool               `json:"split_tunnel"`
+	BypassDomains  []string           `json:"bypass_domains,omitempty"`
+	RawConfig      string             `json:"raw_config,omitempty"`
+	AmneziaConfig  *AmneziaWGConfig   `json:"amnezia_config,omitempty"`
+	OpenConnect    *OpenConnectConfig `json:"openconnect_config,omitempty"`
+	IsSubscription bool               `json:"is_subscription,omitempty"`
+	SubID          string             `json:"sub_id,omitempty"`
 }
 
 // AmneziaWGConfig represents configuration parameters for AmneziaWG protocol.
@@ -109,6 +109,7 @@ type Settings struct {
 	CheckUpdates          bool      `json:"check_updates"`
 	KillSwitch            bool      `json:"kill_switch"`
 	DNSLeakProtection     bool      `json:"dns_leak_protection"`
+	AutoBypassEnabled     bool      `json:"auto_bypass_enabled,omitempty"`
 	BypassMode            string    `json:"bypass_mode"` // "auto" (default), "on", or "off"
 	SubscriptionURL       string    `json:"subscription_url"`
 	SubscriptionToken     string    `json:"subscription_token"`

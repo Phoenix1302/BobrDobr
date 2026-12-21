@@ -201,7 +201,7 @@ func main() {
 
 	// 0. Initialize robust persistent file logging with automatic rotation and safe stdout fallback
 	appDir := getAppDataDir()
-	logWriter, err := logger.Setup(appDir, "1.4.0")
+	logWriter, err := logger.Setup(appDir, "1.4.1")
 	if err == nil {
 		defer logWriter.Close()
 	}
@@ -280,7 +280,7 @@ func main() {
 		log.Printf("[ВНИМАНИЕ] Не удалось автоматически повысить привилегии: продолжение работы")
 	}
 
-	log.Println("[БОБР] Запуск БобрДобр VPN v1.4.0 (Go Native Engine)...")
+	log.Println("[БОБР] Запуск БобрДобр VPN v1.4.1 (Go Native Engine)...")
 
 	// 2. Initialize encrypted configuration store
 	store, err := config.NewStore(configPath)
@@ -443,10 +443,11 @@ func main() {
 	var isSwitching bool
 	var tunnelConnected bool
 	netDetector := vpn.NewNetworkDetector()
-	var probeMu sync.Mutex
+	var probeMu, probeDialMu sync.Mutex
 	var subscriptionMu sync.Mutex
 	var subscriptionRevision uint64
-	var probeInFlight bool
+	var probeInFlight, recheckPending bool
+	var probeGeneration uint64
 
 	hasActiveSubscription := func(st config.Settings, profiles []config.Profile) bool {
 		if strings.TrimSpace(st.SubscriptionURL) != "" {
@@ -528,6 +529,7 @@ func main() {
 			"hasOpenConnect":     ocProf != nil,
 			"bypassAvailable":    hasSub && ocProf != nil && hasCreds,
 			"bypassMode":         config.NormalizeBypassMode(st.BypassMode),
+			"bypassEnabled":      st.BypassEnabled(),
 			"bypassActive":       curBypass,
 			"networkState":       string(cached.State),
 			"vpnReachable":       cached.VPNReachable,
@@ -537,10 +539,19 @@ func main() {
 
 	runNetworkProbe := func(reason string, onlyIfIdle bool) {
 		probeMu.Lock()
-		if probeInFlight {
+		if reason == "after_stop" && !recheckPending {
 			probeMu.Unlock()
 			return
 		}
+		if reason == "bypass_disabled" {
+			recheckPending = true
+		}
+		if probeInFlight && reason != "bypass_disabled" && reason != "after_stop" {
+			probeMu.Unlock()
+			return
+		}
+		probeGeneration++
+		generation := probeGeneration
 		probeInFlight = true
 		probeMu.Unlock()
 
@@ -548,7 +559,9 @@ func main() {
 			defer crash.Recover("runNetworkProbe")
 			defer func() {
 				probeMu.Lock()
-				probeInFlight = false
+				if generation == probeGeneration {
+					probeInFlight = false
+				}
 				probeMu.Unlock()
 			}()
 
@@ -558,7 +571,12 @@ func main() {
 			mode := config.NormalizeBypassMode(st.BypassMode)
 			ocProf := findPreferredOCProfile(profiles, st.ActiveProfileID)
 			_, _, _, _, hasCreds := resolveBypassCreds()
-			if !hasSub || mode != config.BypassModeAuto || ocProf == nil || !hasCreds {
+			if !hasSub || st.BypassEnabled() || mode != config.BypassModeAuto || ocProf == nil || !hasCreds {
+				probeMu.Lock()
+				if generation == probeGeneration {
+					recheckPending = false
+				}
+				probeMu.Unlock()
 				emitBypassStatus()
 				return
 			}
@@ -576,7 +594,27 @@ func main() {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 			defer cancel()
+			// Serialize actual dials: a stale check must never overwrite the
+			// cached result of the fresh check after a banner action.
+			probeDialMu.Lock()
+			defer probeDialMu.Unlock()
+			probeMu.Lock()
+			stale := generation != probeGeneration
+			probeMu.Unlock()
+			if stale {
+				return
+			}
 			res := netDetector.Probe(ctx, host, port)
+			probeMu.Lock()
+			current := generation == probeGeneration
+			if current {
+				recheckPending = false
+			}
+			probeMu.Unlock()
+			latest, _ := store.GetSettings()
+			if !current || latest.BypassEnabled() || latest.BypassMode != config.BypassModeAuto {
+				return
+			}
 			ui.Log(fmt.Sprintf("Проверка доступности сети завершена: state=%s (vpn=%t, ref=%t)", res.State, res.VPNReachable, res.ReferenceReachable), "БОБР")
 			emitBypassStatus()
 
@@ -779,7 +817,12 @@ func main() {
 					"profileId":    curProfID,
 					"bypassActive": curBypass,
 				})
-				if ev.State == vpn.StateError && !curBypass && !vpn.IsAuthError(ev.Message) {
+				probeMu.Lock()
+				retryProbe := recheckPending
+				probeMu.Unlock()
+				if retryProbe && !switching && (ev.State == vpn.StateDisconnected || ev.State == vpn.StateError) {
+					runNetworkProbe("after_stop", true)
+				} else if ev.State == vpn.StateError && !curBypass && !vpn.IsAuthError(ev.Message) {
 					runNetworkProbe("after_failure", false)
 				}
 			}
@@ -819,6 +862,7 @@ func main() {
 
 		tunnelMu.Lock()
 		if !switching {
+			tunnelConnected = false
 			isRunning = false
 			activeBypassDomains = nil
 			activeBypass = false
@@ -827,6 +871,12 @@ func main() {
 			}
 		}
 		tunnelMu.Unlock()
+		probeMu.Lock()
+		retryProbe := recheckPending
+		probeMu.Unlock()
+		if retryProbe && !switching {
+			runNetworkProbe("after_stop", true)
+		}
 	}
 
 	startProfileTunnel := func(p config.Profile) {
@@ -839,7 +889,7 @@ func main() {
 			st, _ := store.GetSettings()
 			profilesAll, _ := store.ListProfiles()
 			hasSub := hasActiveSubscription(st, profilesAll)
-			bypassMode := config.NormalizeBypassMode(st.BypassMode)
+			bypassEnabled := st.BypassEnabled()
 
 			if p.IsSubscription {
 				if allowed, blockReason := canConnectProfile(p, st.SubscriptionStatus, st.SubscriptionExpiresAt, time.Now()); !allowed {
@@ -864,7 +914,7 @@ func main() {
 			useBypass := false
 			var wsURL, wsSecret, wsMode string
 			var wsPingSec int
-			if hasSub && bypassMode == config.BypassModeOn {
+			if hasSub && bypassEnabled {
 				if p.Protocol != config.ProtocolOpenConnect {
 					msg := "В режиме обхода ограничений доступен только профиль OpenConnect"
 					ui.Log(msg, "ВНИМАНИЕ")
@@ -1505,7 +1555,7 @@ func main() {
 			p, err := store.GetProfile(req.ID)
 			if err == nil {
 				settings, _ := store.GetSettings()
-				if p.Protocol != config.ProtocolOpenConnect && settings.BypassMode == config.BypassModeOn {
+				if p.Protocol != config.ProtocolOpenConnect && settings.BypassEnabled() {
 					profiles, _ := store.ListProfiles()
 					if hasActiveSubscription(settings, profiles) {
 						ui.Emit("toastError", map[string]interface{}{"message": "В режиме обхода доступны только подключения OpenConnect"})
@@ -1542,14 +1592,17 @@ func main() {
 		runNetworkProbe("manual", true)
 	})
 
-	saveBypassMode := func(st config.Settings, mode string) {
-		st.BypassMode = mode
+	saveBypassMode := func(st config.Settings, enabled bool) {
+		st.SetBannerBypass(enabled)
 		if err := store.SaveSettings(st); err != nil {
 			ui.Emit("toastError", map[string]interface{}{"message": "Не удалось сохранить режим обхода"})
 			return
 		}
 		ui.Emit("settingsLoaded", st)
 		emitBypassStatus()
+		if !enabled && st.BypassMode == config.BypassModeAuto {
+			runNetworkProbe("bypass_disabled", true)
+		}
 	}
 	ui.On("disableBypass", func(payload json.RawMessage) {
 		st, err := store.GetSettings()
@@ -1557,7 +1610,7 @@ func main() {
 			ui.Emit("toastError", map[string]interface{}{"message": "Не удалось прочитать настройки"})
 			return
 		}
-		saveBypassMode(st, config.BypassModeOff)
+		saveBypassMode(st, false)
 	})
 	ui.On("enableBypass", func(payload json.RawMessage) {
 		st, _ := store.GetSettings()
@@ -1574,7 +1627,9 @@ func main() {
 			ui.Emit("toastError", map[string]interface{}{"message": "Резервный канал не настроен для этой подписки"})
 			return
 		}
-		saveBypassMode(st, config.BypassModeOn)
+		if st.BypassMode == config.BypassModeAuto {
+			saveBypassMode(st, true)
+		}
 	})
 
 	ui.On("selectProfile", func(payload json.RawMessage) {
@@ -2078,6 +2133,9 @@ func main() {
 			cur.CheckUpdates = newSettings.CheckUpdates
 			if newSettings.BypassMode != "" {
 				cur.BypassMode = config.NormalizeBypassMode(newSettings.BypassMode)
+				if cur.BypassMode != config.BypassModeAuto {
+					cur.AutoBypassEnabled = false
+				}
 			}
 			_ = store.SaveSettings(cur)
 			if errAutoStart := gui.SetAutoStart(cur.AutoStart); errAutoStart != nil {
@@ -2147,7 +2205,7 @@ func main() {
 		}
 	})
 
-	currentAppVersion := "1.4.0"
+	currentAppVersion := "1.4.1"
 
 	ui.On("checkUpdate", func(payload json.RawMessage) {
 		ui.Log("Проверка обновлений на сервере...", "БОБР")

@@ -2823,7 +2823,7 @@
           <div class="brand-text-col">
             <div class="brand-title-row">
               <span class="brand-name">БобрДобр VPN</span>
-              <span class="version-badge" id="app-ver-badge" title="Нажмите для проверки обновлений">v1.4.0</span>
+              <span class="version-badge" id="app-ver-badge" title="Нажмите для проверки обновлений">v1.4.1</span>
               <span class="update-badge" id="app-update-badge" style="display:none;" onclick="openModal('update-modal')">🚀 Обновление</span>
             </div>
           </div>
@@ -2925,7 +2925,7 @@
       </div>
       <div class="logs-content" id="logs-console">
         <div class="log-row" data-tag="БОБР">
-          <span class="log-time">00:00:00</span> <span class="tag-bobr">[БОБР]</span> Гидросистема БобрДобр VPN v1.4.0 готова к работе.
+          <span class="log-time">00:00:00</span> <span class="tag-bobr">[БОБР]</span> Гидросистема БобрДобр VPN v1.4.1 готова к работе.
         </div>
       </div>
       <div class="logs-empty-state" id="logs-empty-filter" style="display:none;">
@@ -3623,7 +3623,7 @@
         <div class="sub-section-card" style="padding: 14px;">
           <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:8px;">
             <div style="font-weight:700; color:#fff; font-size:13px;" id="update-release-title">Список изменений</div>
-            <span style="font-size:11px; color:#38bdf8; background:rgba(6,182,212,0.15); padding:2px 8px; border-radius:4px; border:1px solid rgba(6,182,212,0.3);" id="update-release-tag">v1.4.0</span>
+            <span style="font-size:11px; color:#38bdf8; background:rgba(6,182,212,0.15); padding:2px 8px; border-radius:4px; border:1px solid rgba(6,182,212,0.3);" id="update-release-tag">v1.4.1</span>
           </div>
           <div id="update-release-desc" style="white-space: pre-wrap; word-break: break-word; line-height: 1.5; font-size: 12px; color: #cbd5e1; max-height: 220px; overflow-y: auto; background: rgba(10, 15, 20, 0.4); padding: 10px 12px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.05);">Описание изменений...</div>
         </div>
@@ -3769,7 +3769,7 @@
           <div style="display:flex; justify-content:space-between; align-items:center; margin-top:10px; padding-top:10px; border-top:1px solid rgba(255,255,255,0.06);">
             <div>
               <div style="font-size:11.5px; color:#fff; font-weight:700;">Версия программы:</div>
-              <div style="font-size:11px; color:var(--text-muted);">БобрДобр VPN v1.4.0 (Go Native Engine)</div>
+              <div style="font-size:11px; color:var(--text-muted);">БобрДобр VPN v1.4.1 (Go Native Engine)</div>
             </div>
             <button class="btn btn-xs" onclick="showToast('Проверка обновлений на сервере...', 'info', 2000, null, null, 'update'); callGo('checkUpdate')">🔄 Проверить обновления</button>
           </div>
@@ -3863,6 +3863,7 @@
         hasOpenConnect: false,
         bypassAvailable: false,
         bypassMode: "auto",
+        bypassEnabled: false,
         bypassActive: false,
         networkState: "unknown"
       },
@@ -4207,8 +4208,8 @@
       const hint = document.getElementById("bypass-mode-hint");
       const b = appState.bypass || {};
       const enabled = !!b.hasSubscription;
-      document.getElementById("bypass-enabled-banner").classList.toggle("show", b.bypassMode === "on");
-      if (b.bypassMode !== "auto") document.getElementById("bypass-offer-banner").classList.remove("show");
+      document.getElementById("bypass-enabled-banner").classList.toggle("show", !!b.bypassEnabled);
+      if (b.bypassEnabled || b.bypassMode !== "auto" || b.networkState !== "restricted") document.getElementById("bypass-offer-banner").classList.remove("show");
       if (seg) {
         seg.classList.toggle("disabled", !enabled);
       }
@@ -5568,7 +5569,7 @@
         const isConnecting = (p.id === (appState.activeProfileId || activeId)) && (appState.status === "connecting");
 
         const isSub = isSubscriptionProfile(p);
-        const bypassForcedOn = !!(appState.bypass && appState.bypass.hasSubscription && appState.bypass.bypassMode === "on");
+        const bypassForcedOn = !!(appState.bypass && appState.bypass.hasSubscription && appState.bypass.bypassEnabled);
         const bypassActiveNow = !!(appState.bypass && appState.bypass.bypassActive);
         const isBypassDisabledCard = bypassForcedOn && p.protocol !== "openconnect" && !isConnected && !isConnecting;
         const showBypassBadge = p.protocol === "openconnect" && ((isConnected || isConnecting) && bypassActiveNow || (bypassForcedOn && appState.bypass.hasSubscription));
@@ -6750,7 +6751,7 @@
             if (data.error) {
               showToast(`Ошибка проверки обновлений: ${data.error}`, "error", 5000, null, null, "update");
             } else {
-              const ver = data.latest ? (data.latest.startsWith("v") ? data.latest : "v" + data.latest) : "v1.4.0";
+              const ver = data.latest ? (data.latest.startsWith("v") ? data.latest : "v" + data.latest) : "v1.4.1";
               showToast(`У вас установлена актуальная версия БобрДобр VPN (${ver})`, "success", 4000, null, null, "update");
             }
           }
@@ -6767,7 +6768,7 @@
           break;
 
         case "bypassOffer": {
-          if (appState.status === "connected" || appState.bypass.bypassMode !== "auto") break;
+          if (appState.status === "connected" || appState.bypass.bypassEnabled || appState.bypass.bypassMode !== "auto") break;
           const banner = document.getElementById("bypass-offer-banner");
           const msgEl = document.getElementById("bypass-offer-message");
           if (msgEl && data.message) msgEl.textContent = data.message;
@@ -6777,14 +6778,14 @@
 
         case "ready": {
           const appVerEl = document.getElementById("app-ver-badge");
-          if (appVerEl) appVerEl.textContent = "v1.4.0";
+          if (appVerEl) appVerEl.textContent = "v1.4.1";
           break;
         }
 
         case "settingsLoaded":
           {
             const appVerEl = document.getElementById("app-ver-badge");
-            if (appVerEl) appVerEl.textContent = "v1.4.0";
+            if (appVerEl) appVerEl.textContent = "v1.4.1";
           }
           if (data) {
             appState.settings = data;
@@ -6809,6 +6810,7 @@
             if (data.bypass_mode) {
               if (!appState.bypass) appState.bypass = {};
               appState.bypass.bypassMode = data.bypass_mode;
+              appState.bypass.bypassEnabled = data.bypass_mode === "on" || (data.bypass_mode === "auto" && !!data.auto_bypass_enabled);
             }
             updateBypassSettingsUI();
             if (data.subscription_status) {
@@ -6927,7 +6929,7 @@
       if (typeof window.nativeBridgeCall === "function") {
         bridgeReady = true;
         const appVerEl = document.getElementById("app-ver-badge");
-        if (appVerEl) appVerEl.textContent = "v1.4.0";
+        if (appVerEl) appVerEl.textContent = "v1.4.1";
         callGo("ready");
       } else {
         setTimeout(initBridge, 60);
