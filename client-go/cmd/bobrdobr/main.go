@@ -201,7 +201,7 @@ func main() {
 
 	// 0. Initialize robust persistent file logging with automatic rotation and safe stdout fallback
 	appDir := getAppDataDir()
-	logWriter, err := logger.Setup(appDir, "1.4.3")
+	logWriter, err := logger.Setup(appDir, "1.4.4")
 	if err == nil {
 		defer logWriter.Close()
 	}
@@ -280,7 +280,7 @@ func main() {
 		log.Printf("[ВНИМАНИЕ] Не удалось автоматически повысить привилегии: продолжение работы")
 	}
 
-	log.Println("[БОБР] Запуск БобрДобр VPN v1.4.3 (Go Native Engine)...")
+	log.Println("[БОБР] Запуск БобрДобр VPN v1.4.4 (Go Native Engine)...")
 
 	// 2. Initialize encrypted configuration store
 	store, err := config.NewStore(configPath)
@@ -879,11 +879,13 @@ func main() {
 		}
 	}
 
-	startProfileTunnel := func(p config.Profile) {
+	startProfileTunnel := func(p config.Profile, selectProfile bool) {
+		if !transitionMu.TryLock() {
+			return // A start/switch is already in progress; never queue another.
+		}
 		go func() {
 			defer crash.Recover(fmt.Sprintf("startProfileTunnel(%s)", p.Name))
 
-			transitionMu.Lock()
 			defer transitionMu.Unlock()
 
 			st, _ := store.GetSettings()
@@ -946,6 +948,28 @@ func main() {
 					return
 				}
 				useBypass = true
+			}
+
+			disconnected, err := netadapter.NetworkDisconnected()
+			if err != nil {
+				log.Printf("Не удалось проверить сетевые интерфейсы: %v", err)
+			} else if disconnected {
+				const title = "Нет подключения к сети"
+				const message = "Подключитесь к Wi-Fi, Ethernet или мобильной сети и попробуйте снова."
+				ui.Log(title+". "+message, "ВНИМАНИЕ")
+				if ui.IsVisible() {
+					ui.Emit("networkDisconnected", map[string]string{"title": title, "message": message})
+				} else if systemTray != nil && st.Notifications {
+					systemTray.ShowNotification(title, message)
+				}
+				return
+			}
+			if selectProfile {
+				if err := store.SelectProfile(p.ID); err != nil {
+					ui.Emit("toastError", map[string]string{"message": "Не удалось сохранить выбранный профиль: " + err.Error()})
+					return
+				}
+				ui.Emit("profileStartAccepted", map[string]string{"id": p.ID})
 			}
 
 			tunnelMu.Lock()
@@ -1462,7 +1486,7 @@ func main() {
 					go func(prof config.Profile) {
 						defer crash.Recover("AutoConnect")
 						time.Sleep(800 * time.Millisecond)
-						startProfileTunnel(prof)
+						startProfileTunnel(prof, false)
 					}(p)
 					break
 				}
@@ -1530,7 +1554,7 @@ func main() {
 					})
 					return
 				}
-				startProfileTunnel(*targetProfile)
+				startProfileTunnel(*targetProfile, false)
 			} else {
 				ui.Log("Нет активного профиля для подключения. Выберите профиль из списка.", "ВНИМАНИЕ")
 			}
@@ -1577,9 +1601,7 @@ func main() {
 					})
 					return
 				}
-				settings.ActiveProfileID = req.ID
-				_ = store.SaveSettings(settings)
-				startProfileTunnel(p)
+				startProfileTunnel(p, true)
 			}
 		}
 	})
@@ -1939,7 +1961,7 @@ func main() {
 
 			if isThisActive {
 				ui.Log(fmt.Sprintf("Профиль '%s' активен: перезапуск для применения новых параметров...", p.Name), "БОБР")
-				startProfileTunnel(p)
+				startProfileTunnel(p, false)
 			}
 		}
 	})
@@ -2205,7 +2227,7 @@ func main() {
 		}
 	})
 
-	currentAppVersion := "1.4.3"
+	currentAppVersion := "1.4.4"
 
 	ui.On("checkUpdate", func(payload json.RawMessage) {
 		ui.Log("Проверка обновлений на сервере...", "БОБР")

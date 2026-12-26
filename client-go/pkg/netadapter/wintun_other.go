@@ -20,6 +20,9 @@ var (
 	mockStats   = make(map[string]AdapterStats)
 )
 
+// The connection preflight is implemented by the Windows client.
+func NetworkDisconnected() (bool, error) { return false, nil }
+
 // AdapterStats represents network telemetry for an adapter.
 type AdapterStats struct {
 	RxBytes uint64 `json:"rx_bytes"`

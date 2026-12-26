@@ -117,6 +117,23 @@ func (s *Store) SaveSettings(settings Settings) error {
 	return s.saveSettings(settings, nil, nil)
 }
 
+// SelectProfile persists only the selection, preserving concurrent settings updates.
+func (s *Store) SelectProfile(id string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.state.Profiles {
+		if p.ID == id {
+			if s.state.Settings.ActiveProfileID == id {
+				return nil
+			}
+			next := s.state
+			next.Settings.ActiveProfileID = id
+			return s.commitLocked(next)
+		}
+	}
+	return ErrProfileNotFound
+}
+
 func (s *Store) GetSubscriptionBypass() SubscriptionBypass {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
